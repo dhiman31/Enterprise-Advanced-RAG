@@ -6,4 +6,6 @@ __pycache__/
 .env
 storage/uploads/*
 !storage/uploads/.gitkeep
+storage/*.db
+storage/*.db-*
 enterprise-rag-test-documents/*
