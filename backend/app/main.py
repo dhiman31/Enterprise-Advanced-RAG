@@ -1,40 +1,83 @@
+"""Local-first, multi-tenant Enterprise RAG API."""
+
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+import sqlite3
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from pydantic import BaseModel, Field
 
+from app.auth import (
+    ROLES,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    require_admin,
+    verify_password,
+)
 from app.chunker import chunk_document
 from app.database import (
+    create_tenant_and_admin,
+    create_user,
+    delete_document,
     get_document,
     get_document_chunks,
+    get_parent_chunks,
+    get_tenant_by_slug,
+    get_user_by_email,
     initialize_database,
     list_documents,
     save_document_and_chunks,
 )
-from app.document_parser import (
-    DocumentParseError,
-    SUPPORTED_EXTENSIONS,
-    parse_document,
+from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
+from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
+from app.vector_store import (
+    COLLECTION_NAME,
+    delete_document_vectors,
+    get_document_vector_count,
+    get_searchable_chunks,
+    initialize_vector_store,
+    upsert_document_chunks,
 )
-
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 UPLOAD_DIR = BASE_DIR / "storage" / "uploads"
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_FILE_SIZE = 10 * 1024 * 1024
+
+
+class TenantRegistration(BaseModel):
+    tenant_name: str = Field(min_length=2, max_length=120)
+    tenant_slug: str = Field(min_length=2, max_length=60, pattern=r"^[a-z0-9-]+$")
+    admin_name: str = Field(min_length=2, max_length=120)
+    admin_email: str
+    password: str = Field(min_length=10, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class UserCreate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    email: str
+    password: str = Field(min_length=10, max_length=128)
+    role: str
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
+    initialize_vector_store()
     yield
 
 
 app = FastAPI(
     title="Enterprise RAG API",
-    description="A simple local-first enterprise document assistant backend.",
-    version="0.4.0",
+    description="A local-first, multi-tenant enterprise knowledge assistant backend.",
+    version="0.6.0",
     lifespan=lifespan,
 )
 
@@ -44,133 +87,225 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
-async def upload_document(file: UploadFile = File(...)) -> dict:
-    """Save, parse, chunk and persist an uploaded document."""
-    if not file.filename:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="A filename is required.",
+@app.post("/api/v1/auth/register-tenant", status_code=status.HTTP_201_CREATED)
+def register_tenant(data: TenantRegistration) -> dict:
+    """Create a tenant and its first administrator in one transaction."""
+    if "@" not in data.admin_email or "." not in data.admin_email.rsplit("@", 1)[-1]:
+        raise HTTPException(status_code=422, detail="A valid admin email is required.")
+    tenant_id, user_id = str(uuid4()), str(uuid4())
+    try:
+        tenant = create_tenant_and_admin(
+            tenant_id=tenant_id,
+            tenant_name=data.tenant_name.strip(),
+            slug=data.tenant_slug,
+            user_id=user_id,
+            email=str(data.admin_email),
+            full_name=data.admin_name.strip(),
+            password_hash=hash_password(data.password),
         )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="Tenant slug or email already exists.") from exc
+    return {"tenant": tenant, "admin_user_id": user_id, "message": "Tenant created. Please log in."}
 
+
+@app.post("/api/v1/auth/login")
+def login(data: LoginRequest) -> dict:
+    user = get_user_by_email(data.email)
+    if not user or not user["is_active"] or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = create_access_token(user)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+            "tenant_id": user["tenant_id"],
+            "tenant_name": user["tenant_name"],
+        },
+    }
+
+
+@app.get("/api/v1/auth/me")
+def get_me(user: dict = Depends(get_current_user)) -> dict:
+    return {
+        "id": user["id"], "email": user["email"], "full_name": user["full_name"],
+        "role": user["role"], "tenant_id": user["tenant_id"],
+        "tenant_name": user["tenant_name"],
+    }
+
+
+@app.post("/api/v1/admin/users", status_code=status.HTTP_201_CREATED)
+def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> dict:
+    if "@" not in data.email or "." not in data.email.rsplit("@", 1)[-1]:
+        raise HTTPException(status_code=422, detail="A valid email is required.")
+    if data.role not in ROLES:
+        raise HTTPException(status_code=422, detail=f"Role must be one of: {', '.join(sorted(ROLES))}.")
+    try:
+        user = create_user(
+            user_id=str(uuid4()), tenant_id=admin["tenant_id"], email=data.email,
+            full_name=data.full_name.strip(), password_hash=hash_password(data.password),
+            role=data.role,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="A user with this email already exists.") from exc
+    return {"id": user["id"], "email": user["email"], "role": user["role"],
+            "tenant_id": user["tenant_id"], "tenant_name": user["tenant_name"]}
+
+
+@app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
+async def upload_document(
+    file: UploadFile = File(...),
+    allowed_roles: list[str] = Form(...),
+    user: dict = Depends(get_current_user),
+) -> dict:
+    """Upload a document; tenant identity always comes from the access token."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="A filename is required.")
     extension = Path(file.filename).suffix.lower()
     if extension not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(
-            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Unsupported file type. Upload a PDF, DOCX, TXT or MD file.",
-        )
+        raise HTTPException(status_code=415, detail="Upload a PDF, DOCX, TXT or MD file.")
+    if not allowed_roles or any(role not in ROLES for role in allowed_roles):
+        raise HTTPException(status_code=422, detail=f"allowed_roles must use: {', '.join(sorted(ROLES))}.")
+    allowed_roles = sorted(set(allowed_roles))
 
     contents = await file.read(MAX_FILE_SIZE + 1)
-
     if not contents:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The uploaded file is empty.",
-        )
-
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
     if len(contents) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Maximum upload size is 10 MB.",
-        )
+        raise HTTPException(status_code=413, detail="Maximum upload size is 10 MB.")
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     document_id = str(uuid4())
     stored_path = UPLOAD_DIR / f"{document_id}{extension}"
     stored_path.write_bytes(contents)
+    vectors_may_exist = False
 
     try:
         parsed = parse_document(stored_path)
         chunks = chunk_document(parsed, extension[1:])
+        searchable_chunks = get_searchable_chunks(chunks)
+        vectors = embed_texts([chunk.text for chunk in searchable_chunks])
+        if len(vectors) != len(searchable_chunks):
+            raise RuntimeError("Embedding count does not match searchable chunk count.")
 
-        original_filename = Path(file.filename.replace("\\", "/")).name
+        filename = Path(file.filename.replace("\\", "/")).name
         file_type = extension[1:]
-        chunking_strategies = {
-            "pdf": "recursive_parent_child",
-            "md": "structural_heading",
-            "txt": "recursive_text",
-            "docx": "recursive_text",
+        strategies = {
+            "pdf": "recursive_parent_child", "md": "structural_heading",
+            "txt": "recursive_text", "docx": "recursive_text",
         }
-
         try:
             storage_path = stored_path.relative_to(BASE_DIR).as_posix()
         except ValueError:
-            # This fallback is mainly useful for tests that use a temporary
-            # upload directory outside the project folder.
             storage_path = stored_path.as_posix()
-
-        document_record = {
+        document = {
             "id": document_id,
-            "filename": original_filename,
+            "tenant_id": user["tenant_id"],
+            "tenant_name": user["tenant_name"],
+            "uploaded_by": user["id"],
+            "allowed_roles": allowed_roles,
+            "filename": filename,
             "file_type": file_type,
             "storage_path": storage_path,
             "size_bytes": len(contents),
             "character_count": len(parsed.text),
             "page_count": len(parsed.page_texts) if parsed.page_texts is not None else None,
-            "chunking_strategy": chunking_strategies[file_type],
+            "chunking_strategy": strategies[file_type],
             "checksum_sha256": sha256(contents).hexdigest(),
             "status": "processed",
         }
 
-        # The document row and all chunk rows are saved atomically.
-        save_document_and_chunks(document_record, chunks)
-
+        vectors_may_exist = bool(searchable_chunks)
+        vector_count = upsert_document_chunks(
+            document_id=document_id, filename=filename, file_type=file_type,
+            tenant_id=user["tenant_id"], tenant_name=user["tenant_name"],
+            allowed_roles=allowed_roles, chunks=searchable_chunks, vectors=vectors,
+        )
+        save_document_and_chunks(document, chunks)
     except DocumentParseError as exc:
         stored_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
+        if vectors_may_exist:
+            delete_document_vectors(document_id, user["tenant_id"])
         stored_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except Exception:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        if vectors_may_exist:
+            try:
+                delete_document_vectors(document_id, user["tenant_id"])
+            except Exception:
+                pass
         stored_path.unlink(missing_ok=True)
-        raise
+        raise HTTPException(status_code=503, detail="Document processing or storage failed.") from exc
 
     return {
-        "document_id": document_id,
-        "filename": original_filename,
-        "file_type": file_type,
-        "size_bytes": len(contents),
-        "character_count": len(parsed.text),
-        "page_count": document_record["page_count"],
-        "chunking_strategy": document_record["chunking_strategy"],
-        "chunk_count": len(chunks),
-        "stored": True,
-        "chunks": [chunk.to_dict() for chunk in chunks],
+        "document_id": document_id, "filename": filename, "file_type": file_type,
+        "tenant_id": user["tenant_id"], "tenant_name": user["tenant_name"],
+        "allowed_roles": allowed_roles, "chunk_count": len(chunks),
+        "embedded_chunk_count": vector_count, "embedding_model": MODEL_NAME,
+        "embedding_dimension": EMBEDDING_DIMENSION, "vector_collection": COLLECTION_NAME,
+        "stored_in_sqlite": True, "stored_in_qdrant": True,
     }
 
 
 @app.get("/api/v1/documents")
-def get_documents() -> dict:
-    """List uploaded documents and their metadata."""
-    documents = list_documents()
+def get_documents(user: dict = Depends(get_current_user)) -> dict:
+    documents = list_documents(user["tenant_id"], user["role"])
     return {"count": len(documents), "documents": documents}
 
 
 @app.get("/api/v1/documents/{document_id}")
-def get_document_by_id(document_id: str) -> dict:
-    document = get_document(document_id)
+def get_document_by_id(document_id: str, user: dict = Depends(get_current_user)) -> dict:
+    document = get_document(document_id, user["tenant_id"], user["role"])
     if document is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
-        )
+        raise HTTPException(status_code=404, detail="Document not found.")
     return document
 
 
 @app.get("/api/v1/documents/{document_id}/chunks")
-def get_chunks_by_document_id(document_id: str) -> dict:
-    document = get_document(document_id)
+def get_chunks_by_document_id(document_id: str, user: dict = Depends(get_current_user)) -> dict:
+    document = get_document(document_id, user["tenant_id"], user["role"])
     if document is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
-        )
-
-    chunks = get_document_chunks(document_id)
+        raise HTTPException(status_code=404, detail="Document not found.")
+    chunks = get_document_chunks(document_id, user["tenant_id"], user["role"])
     return {"document_id": document_id, "count": len(chunks), "chunks": chunks}
+
+
+@app.get("/api/v1/documents/{document_id}/vectors/count")
+def get_document_vectors(document_id: str, user: dict = Depends(get_current_user)) -> dict:
+    document = get_document(document_id, user["tenant_id"], user["role"])
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {
+        "document_id": document_id, "collection": COLLECTION_NAME,
+        "vector_count": get_document_vector_count(document_id, user["tenant_id"]),
+    }
+
+
+@app.get("/api/v1/documents/{document_id}/parents")
+def get_document_parents(
+    document_id: str,
+    child_ids: list[str],
+    user: dict = Depends(get_current_user),
+) -> dict:
+    document = get_document(document_id, user["tenant_id"], user["role"])
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    parents = get_parent_chunks(child_ids, user["tenant_id"], user["role"], document_id)
+    return {"document_id": document_id, "count": len(parents), "parents": parents}
+
+
+@app.delete("/api/v1/documents/{document_id}")
+def remove_document(document_id: str, admin: dict = Depends(require_admin)) -> dict:
+    document = get_document(document_id, admin["tenant_id"], "admin")
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    delete_document_vectors(document_id, admin["tenant_id"])
+    deleted = delete_document(document_id, admin["tenant_id"])
+    path = BASE_DIR / deleted["storage_path"]
+    path.unlink(missing_ok=True)
+    return {"deleted": True, "document_id": document_id}

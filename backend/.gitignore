@@ -8,4 +8,5 @@ storage/uploads/*
 !storage/uploads/.gitkeep
 storage/*.db
 storage/*.db-*
+storage/qdrant/
 enterprise-rag-test-documents/*
