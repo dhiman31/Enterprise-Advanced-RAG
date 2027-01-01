@@ -178,11 +178,7 @@ def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> d
 
 
 @app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
-def upload_document(
-    file: UploadFile = File(...),
-    allowed_roles: list[str] = Form(...),
-    user: dict = Depends(get_current_user),
-) -> dict:
+def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = Form(...), user: dict = Depends(get_current_user)) -> dict:
     """Upload a document; tenant identity always comes from the access token."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="A filename is required.")
@@ -269,10 +265,7 @@ def upload_document(
 
 
 @app.post("/api/v1/retrieval/search")
-def search_authorized_documents(
-    data: RetrievalRequest,
-    user: dict = Depends(get_current_user),
-) -> dict:
+def search_authorized_documents(data: RetrievalRequest, user: dict = Depends(get_current_user)) -> dict:
     """Return relevant authorized source contexts; no LLM generation."""
     try:
         return retrieve_context(
@@ -286,10 +279,7 @@ def search_authorized_documents(
 
 
 @app.post("/api/v1/chat")
-def chat(
-    data: ChatRequest,
-    user: dict = Depends(get_current_user),
-) -> dict:
+def chat(data: ChatRequest, user: dict = Depends(get_current_user)) -> dict:
     """Retrieve authorized evidence and generate a grounded conversational answer."""
     try:
         return answer_question(
@@ -362,11 +352,7 @@ def get_document_vectors(document_id: str, user: dict = Depends(get_current_user
 
 
 @app.get("/api/v1/documents/{document_id}/parents")
-def get_document_parents(
-    document_id: str,
-    child_ids: list[str],
-    user: dict = Depends(get_current_user),
-) -> dict:
+def get_document_parents(document_id: str, child_ids: list[str], user: dict = Depends(get_current_user)) -> dict:
     document = get_document(document_id, user["tenant_id"], user["role"])
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")

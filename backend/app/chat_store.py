@@ -76,9 +76,7 @@ def session_belongs_to_user(session_id: str, user_id: str, tenant_id: str) -> bo
     return row is not None
 
 
-def get_chat_history(
-    session_id: str, user_id: str, tenant_id: str, limit: int = 10
-) -> list[dict[str, str]]:
+def get_chat_history(session_id: str, user_id: str, tenant_id: str, limit: int = 10) -> list[dict[str, str]]:
     with _connect() as connection:
         rows = connection.execute(
             """SELECT role, content FROM chat_messages
@@ -89,13 +87,7 @@ def get_chat_history(
     return [dict(row) for row in reversed(rows)]
 
 
-def save_chat_turn(
-    session_id: str,
-    user_id: str,
-    tenant_id: str,
-    question: str,
-    answer: str,
-) -> None:
+def save_chat_turn(session_id: str, user_id: str, tenant_id: str, question: str, answer: str) -> None:
     now = datetime.now(timezone.utc).isoformat()
     with _connect() as connection:
         session = connection.execute(

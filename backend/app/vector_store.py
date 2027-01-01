@@ -64,11 +64,7 @@ def build_access_filter(tenant_id: str, role: str):
     return Filter(must=conditions)
 
 
-def upsert_document_chunks(
-    document_id: str, filename: str, file_type: str,
-    tenant_id: str, tenant_name: str, allowed_roles: list[str],
-    chunks: list[DocumentChunk], vectors: list[list[float]],
-) -> int:
+def upsert_document_chunks(document_id: str, filename: str, file_type: str, tenant_id: str, tenant_name: str, allowed_roles: list[str], chunks: list[DocumentChunk], vectors: list[list[float]]) -> int:
     from qdrant_client.models import PointStruct
 
     if len(chunks) != len(vectors):

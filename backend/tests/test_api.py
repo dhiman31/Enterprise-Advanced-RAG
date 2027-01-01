@@ -28,8 +28,7 @@ def isolated_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "embed_texts", lambda texts: [[0.0] * 384 for _ in texts])
     stored = {}
 
-    def fake_upsert_document_chunks(document_id, filename, file_type, tenant_id,
-                                    tenant_name, allowed_roles, chunks, vectors):
+    def fake_upsert_document_chunks(document_id, filename, file_type, tenant_id, tenant_name, allowed_roles, chunks, vectors):
         stored[(tenant_id, document_id)] = len(chunks)
         return len(chunks)
 

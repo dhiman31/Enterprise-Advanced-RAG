@@ -88,13 +88,7 @@ def _format_contexts(contexts: list[dict]) -> tuple[str, list[dict]]:
     return "\n\n---\n\n".join(blocks), sources
 
 
-def answer_question(
-    *,
-    query: str,
-    user: dict,
-    top_k: int = 5,
-    session_id: str | None = None,
-) -> dict:
+def answer_question(*, query: str, user: dict, top_k: int = 5, session_id: str | None = None) -> dict:
     """Run one authenticated RAG turn and persist the resulting conversation."""
     user_id = user["id"]
     tenant_id = user["tenant_id"]

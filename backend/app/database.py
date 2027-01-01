@@ -165,10 +165,7 @@ def initialize_database() -> None:
         )
 
 
-def create_tenant_and_admin(
-    tenant_id: str, tenant_name: str, slug: str, user_id: str,
-    email: str, full_name: str, password_hash: str,
-) -> dict:
+def create_tenant_and_admin(tenant_id: str, tenant_name: str, slug: str, user_id: str, email: str, full_name: str, password_hash: str) -> dict:
     with get_connection() as connection:
         connection.execute(
             "INSERT INTO tenants (id, name, slug) VALUES (?, ?, ?)",
@@ -182,8 +179,7 @@ def create_tenant_and_admin(
     return {"id": tenant_id, "name": tenant_name, "slug": slug}
 
 
-def create_user(user_id: str, tenant_id: str, email: str, full_name: str,
-                password_hash: str, role: str) -> dict:
+def create_user(user_id: str, tenant_id: str, email: str, full_name: str, password_hash: str, role: str) -> dict:
     with get_connection() as connection:
         connection.execute(
             """INSERT INTO users (id, tenant_id, email, full_name, password_hash, role)
@@ -301,9 +297,7 @@ def get_document_chunks(document_id: str, tenant_id: str, role: str) -> list[dic
     return result
 
 
-def get_parent_chunks(
-    child_ids: list[str], tenant_id: str, role: str, document_id: str
-) -> list[dict]:
+def get_parent_chunks(child_ids: list[str], tenant_id: str, role: str, document_id: str) -> list[dict]:
     """Fetch authorized parent chunks and the exact matched child IDs."""
     if not child_ids:
         return []

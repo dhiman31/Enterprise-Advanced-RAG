@@ -7,12 +7,7 @@ from app.embeddings import MODEL_NAME, embed_texts
 from app.vector_store import search_chunks
 
 
-def retrieve_context(
-    query: str,
-    tenant_id: str,
-    role: str,
-    top_k: int = 5,
-) -> dict:
+def retrieve_context(query: str, tenant_id: str, role: str, top_k: int = 5) -> dict:
     """Search authorized child chunks and return deduplicated context records.
 
     PDF child matches are expanded to their complete parent pages. Non-PDF

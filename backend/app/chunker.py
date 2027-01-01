@@ -23,12 +23,7 @@ class DocumentChunk:
         return asdict(self)
 
 
-def chunk_document(
-    parsed: ParsedDocument,
-    file_type: str,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
-) -> list[DocumentChunk]:
+def chunk_document(parsed: ParsedDocument, file_type: str, chunk_size: int = DEFAULT_CHUNK_SIZE, chunk_overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[DocumentChunk]:
     """Choose a chunking strategy based on the original file type."""
     if chunk_size < 100:
         raise ValueError("chunk_size must be at least 100 characters.")
@@ -47,11 +42,7 @@ def chunk_document(
     raise ValueError(f"No chunking strategy is available for '{file_type}'.")
 
 
-def chunk_markdown(
-    text: str,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
-) -> list[DocumentChunk]:
+def chunk_markdown(text: str, chunk_size: int = DEFAULT_CHUNK_SIZE, chunk_overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[DocumentChunk]:
     """Chunk Markdown by heading hierarchy, keeping each chunk's heading path."""
     sections = _read_markdown_sections(text)
     chunks: list[DocumentChunk] = []
@@ -103,11 +94,7 @@ def chunk_markdown(
     return chunks
 
 
-def chunk_pdf(
-    page_texts: list[str],
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
-) -> list[DocumentChunk]:
+def chunk_pdf(page_texts: list[str], chunk_size: int = DEFAULT_CHUNK_SIZE, chunk_overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[DocumentChunk]:
     """Create one parent per PDF page and recursively split it into child chunks.
 
     Retrieval will search child chunks, fetch their parent pages, and deduplicate
@@ -154,11 +141,7 @@ def chunk_pdf(
     return chunks
 
 
-def recursive_split(
-    text: str,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
-) -> list[str]:
+def recursive_split(text: str, chunk_size: int = DEFAULT_CHUNK_SIZE, chunk_overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[str]:
     """Split text using paragraph, line, sentence, word, then character boundaries."""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive.")
@@ -175,12 +158,7 @@ def recursive_split(
     return _recursive_split(text, chunk_size, chunk_overlap, separators)
 
 
-def _recursive_split(
-    text: str,
-    chunk_size: int,
-    chunk_overlap: int,
-    separators: list[str],
-) -> list[str]:
+def _recursive_split(text: str, chunk_size: int, chunk_overlap: int, separators: list[str]) -> list[str]:
     if len(text) <= chunk_size:
         return [text.strip()] if text.strip() else []
 
@@ -247,11 +225,7 @@ def _split_by_characters(text: str, chunk_size: int, chunk_overlap: int) -> list
     return chunks
 
 
-def chunk_plain_text(
-    text: str,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
-) -> list[DocumentChunk]:
+def chunk_plain_text(text: str, chunk_size: int = DEFAULT_CHUNK_SIZE, chunk_overlap: int = DEFAULT_CHUNK_OVERLAP) -> list[DocumentChunk]:
     parts = recursive_split(text, chunk_size, chunk_overlap)
     return [
         DocumentChunk(
