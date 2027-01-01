@@ -5,9 +5,7 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 from pypdf import PdfReader
 
-
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
-
 
 class DocumentParseError(Exception):
     """Raised when a document cannot be parsed into text."""
@@ -18,7 +16,6 @@ class ParsedDocument:
     # PDF page text is kept separately so later chunks can retain page citations.
     # DOCX, TXT and Markdown do not have reliable fixed page numbers.
     page_texts: list[str] | None = None
-
 
 def parse_document(file_path: Path) -> ParsedDocument:
     """Extract text from a supported document on disk."""

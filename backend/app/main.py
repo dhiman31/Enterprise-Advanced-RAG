@@ -18,6 +18,12 @@ from app.auth import (
     require_admin,
     verify_password,
 )
+from app.chat_service import ChatSessionNotFound, answer_question
+from app.chat_store import (
+    get_chat_session_messages,
+    initialize_chat_database,
+    list_chat_sessions,
+)
 from app.chunker import chunk_document
 from app.database import (
     create_tenant_and_admin,
@@ -34,6 +40,7 @@ from app.database import (
 )
 from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
 from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
+from app.llm import LLMConfigurationError
 from app.retrieval import retrieve_context
 from app.vector_store import (
     COLLECTION_NAME,
@@ -75,17 +82,24 @@ class RetrievalRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
 
 
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=2, max_length=4000)
+    conversation_id: str | None = None
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
     initialize_vector_store()
+    initialize_chat_database()
     yield
 
 
 app = FastAPI(
     title="Enterprise RAG API",
     description="A local-first, multi-tenant enterprise knowledge assistant backend.",
-    version="0.6.0",
+    version="0.7.0",
     lifespan=lifespan,
 )
 
@@ -179,8 +193,6 @@ def upload_document(
         raise HTTPException(status_code=422, detail=f"allowed_roles must use: {', '.join(sorted(ROLES))}.")
     allowed_roles = sorted(set(allowed_roles))
 
-    # A sync route runs in FastAPI's worker threadpool. Model inference and
-    # local Qdrant/SQLite operations below therefore do not block the event loop.
     contents = file.file.read(MAX_FILE_SIZE + 1)
     if not contents:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
@@ -212,20 +224,14 @@ def upload_document(
         except ValueError:
             storage_path = stored_path.as_posix()
         document = {
-            "id": document_id,
-            "tenant_id": user["tenant_id"],
-            "tenant_name": user["tenant_name"],
-            "uploaded_by": user["id"],
-            "allowed_roles": allowed_roles,
-            "filename": filename,
-            "file_type": file_type,
-            "storage_path": storage_path,
-            "size_bytes": len(contents),
+            "id": document_id, "tenant_id": user["tenant_id"],
+            "tenant_name": user["tenant_name"], "uploaded_by": user["id"],
+            "allowed_roles": allowed_roles, "filename": filename, "file_type": file_type,
+            "storage_path": storage_path, "size_bytes": len(contents),
             "character_count": len(parsed.text),
             "page_count": len(parsed.page_texts) if parsed.page_texts is not None else None,
             "chunking_strategy": strategies[file_type],
-            "checksum_sha256": sha256(contents).hexdigest(),
-            "status": "processed",
+            "checksum_sha256": sha256(contents).hexdigest(), "status": "processed",
         }
 
         vectors_may_exist = bool(searchable_chunks)
@@ -267,22 +273,58 @@ def search_authorized_documents(
     data: RetrievalRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    """Return relevant authorized source contexts; no LLM generation yet."""
+    """Return relevant authorized source contexts; no LLM generation."""
     try:
         return retrieve_context(
-            query=data.query,
-            tenant_id=user["tenant_id"],
-            role=user["role"],
-            top_k=data.top_k,
+            query=data.query, tenant_id=user["tenant_id"], role=user["role"], top_k=data.top_k,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Dense retrieval failed for user %s", user["id"])
+        raise HTTPException(status_code=503, detail="Retrieval is temporarily unavailable.") from exc
+
+
+@app.post("/api/v1/chat")
+def chat(
+    data: ChatRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    """Retrieve authorized evidence and generate a grounded conversational answer."""
+    try:
+        return answer_question(
+            query=data.message,
+            user=user,
+            top_k=data.top_k,
+            session_id=data.conversation_id,
+        )
+    except ChatSessionNotFound as exc:
+        raise HTTPException(status_code=404, detail="Chat session not found.") from exc
+    except LLMConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Chat generation failed for user %s", user["id"])
         raise HTTPException(
-            status_code=503,
-            detail="Retrieval is temporarily unavailable. Check the server logs.",
+            status_code=502,
+            detail="The assistant could not complete this response. Check server logs and Groq availability.",
         ) from exc
+
+
+@app.get("/api/v1/chat/sessions")
+def get_chat_sessions(user: dict = Depends(get_current_user)) -> dict:
+    sessions = list_chat_sessions(user["id"], user["tenant_id"])
+    return {"count": len(sessions), "sessions": sessions}
+
+
+@app.get("/api/v1/chat/sessions/{conversation_id}")
+def get_chat_session(conversation_id: str, user: dict = Depends(get_current_user)) -> dict:
+    try:
+        messages = get_chat_session_messages(conversation_id, user["id"], user["tenant_id"])
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Chat session not found.") from exc
+    return {"conversation_id": conversation_id, "count": len(messages), "messages": messages}
 
 
 @app.get("/api/v1/documents")

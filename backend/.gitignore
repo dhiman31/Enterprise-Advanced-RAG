@@ -10,3 +10,8 @@ storage/*.db
 storage/*.db-*
 storage/qdrant/
 enterprise-rag-test-documents/*
+scripts/*
+evaluation/*
+storage/chat_history.sqlite3
+storage/chat_history.sqlite3-shm
+storage/chat_history.sqlite3-wal
