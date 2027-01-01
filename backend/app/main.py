@@ -1,6 +1,7 @@
 """Local-first, multi-tenant Enterprise RAG API."""
 
 from contextlib import asynccontextmanager
+import logging
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -33,6 +34,7 @@ from app.database import (
 )
 from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
 from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
+from app.retrieval import retrieve_context
 from app.vector_store import (
     COLLECTION_NAME,
     delete_document_vectors,
@@ -45,6 +47,7 @@ from app.vector_store import (
 BASE_DIR = Path(__file__).resolve().parent.parent
 UPLOAD_DIR = BASE_DIR / "storage" / "uploads"
 MAX_FILE_SIZE = 10 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class TenantRegistration(BaseModel):
@@ -65,6 +68,11 @@ class UserCreate(BaseModel):
     email: str
     password: str = Field(min_length=10, max_length=128)
     role: str
+
+
+class RetrievalRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
 
 
 @asynccontextmanager
@@ -156,7 +164,7 @@ def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> d
 
 
 @app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
-async def upload_document(
+def upload_document(
     file: UploadFile = File(...),
     allowed_roles: list[str] = Form(...),
     user: dict = Depends(get_current_user),
@@ -171,7 +179,9 @@ async def upload_document(
         raise HTTPException(status_code=422, detail=f"allowed_roles must use: {', '.join(sorted(ROLES))}.")
     allowed_roles = sorted(set(allowed_roles))
 
-    contents = await file.read(MAX_FILE_SIZE + 1)
+    # A sync route runs in FastAPI's worker threadpool. Model inference and
+    # local Qdrant/SQLite operations below therefore do not block the event loop.
+    contents = file.file.read(MAX_FILE_SIZE + 1)
     if not contents:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
     if len(contents) > MAX_FILE_SIZE:
@@ -250,6 +260,29 @@ async def upload_document(
         "embedding_dimension": EMBEDDING_DIMENSION, "vector_collection": COLLECTION_NAME,
         "stored_in_sqlite": True, "stored_in_qdrant": True,
     }
+
+
+@app.post("/api/v1/retrieval/search")
+def search_authorized_documents(
+    data: RetrievalRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    """Return relevant authorized source contexts; no LLM generation yet."""
+    try:
+        return retrieve_context(
+            query=data.query,
+            tenant_id=user["tenant_id"],
+            role=user["role"],
+            top_k=data.top_k,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Dense retrieval failed for user %s", user["id"])
+        raise HTTPException(
+            status_code=503,
+            detail="Retrieval is temporarily unavailable. Check the server logs.",
+        ) from exc
 
 
 @app.get("/api/v1/documents")

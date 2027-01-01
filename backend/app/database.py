@@ -304,22 +304,60 @@ def get_document_chunks(document_id: str, tenant_id: str, role: str) -> list[dic
 def get_parent_chunks(
     child_ids: list[str], tenant_id: str, role: str, document_id: str
 ) -> list[dict]:
-    """Fetch authorized parent chunks for child IDs, scoped to the caller tenant."""
+    """Fetch authorized parent chunks and the exact matched child IDs."""
     if not child_ids:
         return []
     parent_clause, parent_params = _role_clause(role, "p.allowed_roles_json")
     child_clause, child_params = _role_clause(role, "c.allowed_roles_json")
+    document_clause, document_params = _role_clause(role, "d.allowed_roles_json")
     placeholders = ",".join("?" for _ in child_ids)
     with get_connection() as connection:
         rows = connection.execute(
-            f"""SELECT DISTINCT p.* FROM chunks c
-                JOIN chunks p ON p.id=c.parent_id
-                WHERE c.id IN ({placeholders}) AND c.tenant_id=? AND p.tenant_id=?
-                  AND c.document_id=? AND p.document_id=?
-                  AND ({child_clause}) AND ({parent_clause})""",
-            (*child_ids, tenant_id, tenant_id, document_id, document_id,
-             *child_params, *parent_params),
+            f"""SELECT p.*, GROUP_CONCAT(DISTINCT c.id) AS matched_child_ids
+                FROM chunks c
+                JOIN chunks p ON p.id = c.parent_id
+                JOIN documents d ON d.id = p.document_id
+                WHERE c.id IN ({placeholders})
+                  AND c.tenant_id = ? AND p.tenant_id = ? AND d.tenant_id = ?
+                  AND c.document_id = ? AND p.document_id = ?
+                  AND ({child_clause}) AND ({parent_clause}) AND ({document_clause})
+                GROUP BY p.id
+                ORDER BY p.chunk_index""",
+            (*child_ids, tenant_id, tenant_id, tenant_id, document_id, document_id,
+             *child_params, *parent_params, *document_params),
         ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["metadata"] = json.loads(item.pop("metadata_json"))
+        item["allowed_roles"] = json.loads(item.pop("allowed_roles_json"))
+        raw_child_ids = item.pop("matched_child_ids") or ""
+        item["matched_child_ids"] = raw_child_ids.split(",") if raw_child_ids else []
+        result.append(item)
+    return result
+
+
+def get_chunks_by_ids(chunk_ids: list[str], tenant_id: str, role: str) -> list[dict]:
+    """Fetch only authorized, current chunk records for a set of IDs."""
+    if not chunk_ids:
+        return []
+
+    chunk_clause, chunk_params = _role_clause(role, "c.allowed_roles_json")
+    document_clause, document_params = _role_clause(role, "d.allowed_roles_json")
+    placeholders = ",".join("?" for _ in chunk_ids)
+
+    with get_connection() as connection:
+        rows = connection.execute(
+            f"""SELECT c.*, d.filename, d.file_type
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE c.id IN ({placeholders})
+                  AND c.tenant_id = ? AND d.tenant_id = ?
+                  AND ({chunk_clause}) AND ({document_clause})
+                ORDER BY c.chunk_index""",
+            (*chunk_ids, tenant_id, tenant_id, *chunk_params, *document_params),
+        ).fetchall()
+
     result = []
     for row in rows:
         item = dict(row)
