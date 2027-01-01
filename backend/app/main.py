@@ -10,6 +10,8 @@ import sqlite3
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 
+from app.sparse_store import delete_document_chunks, index_document_chunks
+
 from app.auth import (
     ROLES,
     create_access_token,
@@ -236,6 +238,14 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
             tenant_id=user["tenant_id"], tenant_name=user["tenant_name"],
             allowed_roles=allowed_roles, chunks=searchable_chunks, vectors=vectors,
         )
+        index_document_chunks(
+            document_id=document_id,
+            tenant_id=user["tenant_id"],
+            allowed_roles=allowed_roles,
+            filename=filename,
+            file_type=file_type,
+            chunks=searchable_chunks,
+        )
         save_document_and_chunks(document, chunks)
     except DocumentParseError as exc:
         stored_path.unlink(missing_ok=True)
@@ -366,6 +376,7 @@ def remove_document(document_id: str, admin: dict = Depends(require_admin)) -> d
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
     delete_document_vectors(document_id, admin["tenant_id"])
+    delete_document_chunks(document_id, admin["tenant_id"])
     deleted = delete_document(document_id, admin["tenant_id"])
     path = BASE_DIR / deleted["storage_path"]
     path.unlink(missing_ok=True)
