@@ -159,3 +159,56 @@ def get_chat_session_messages(session_id: str, user_id: str, tenant_id: str) -> 
                ORDER BY sequence_id ASC""",
             (session_id, user_id, tenant_id),
         ).fetchall()
+
+
+def _save_single_chat_message(
+    session_id: str,
+    user_id: str,
+    tenant_id: str,
+    role: str,
+    content: str,
+) -> dict:
+    """Persist one message and update its session timestamp atomically."""
+    if role not in {"user", "assistant"}:
+        raise ValueError("Unsupported chat message role.")
+    now = datetime.now(timezone.utc)
+    message_id = str(uuid4())
+    with get_connection() as connection:
+        session = connection.execute(
+            """SELECT 1 FROM chat_sessions
+               WHERE id = %s AND user_id = %s AND tenant_id = %s
+               FOR UPDATE""",
+            (session_id, user_id, tenant_id),
+        ).fetchone()
+        if session is None:
+            raise ValueError("Chat session not found.")
+
+        row = connection.execute(
+            """INSERT INTO chat_messages
+               (id, session_id, user_id, tenant_id, role, content, created_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
+               RETURNING id, role, content, created_at""",
+            (message_id, session_id, user_id, tenant_id, role, content, now),
+        ).fetchone()
+        connection.execute(
+            "UPDATE chat_sessions SET updated_at = %s WHERE id = %s",
+            (now, session_id),
+        )
+    return row
+
+
+def save_chat_user_message(
+    session_id: str, user_id: str, tenant_id: str, question: str
+) -> dict:
+    """Persist the user's question before generation starts.
+
+    This ensures an interrupted stream never loses the question itself.
+    """
+    return _save_single_chat_message(session_id, user_id, tenant_id, "user", question)
+
+
+def save_chat_assistant_message(
+    session_id: str, user_id: str, tenant_id: str, answer: str
+) -> dict:
+    """Persist the assistant answer only after generation completes."""
+    return _save_single_chat_message(session_id, user_id, tenant_id, "assistant", answer)

@@ -1,16 +1,20 @@
 """Cloud-first, multi-tenant Enterprise RAG API."""
 
+import asyncio
 from contextlib import asynccontextmanager
+import json
 import logging
 from hashlib import sha256
 from pathlib import Path
 import mimetypes
+import os
 from urllib.parse import quote
 from uuid import uuid4
 import psycopg
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.sparse_store import (
@@ -27,7 +31,12 @@ from app.auth import (
     require_admin,
     verify_password,
 )
-from app.chat_service import ChatSessionNotFound, answer_question
+from app.chat_service import (
+    ChatSessionNotFound,
+    answer_question,
+    prepare_streaming_answer,
+    stream_prepared_answer,
+)
 from app.chat_store import (
     get_chat_session_messages,
     initialize_chat_database,
@@ -55,7 +64,13 @@ from app.object_storage import (
     download_object,
     upload_object,
 )
-from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
+from app.embeddings import (
+    EMBEDDING_DIMENSION,
+    MODEL_NAME,
+    DEVICE,
+    embed_texts,
+    get_embedding_model,
+)
 from app.llm import LLMConfigurationError
 from app.retrieval import retrieve_context
 from app.vector_store import (
@@ -111,14 +126,50 @@ async def lifespan(_: FastAPI):
     initialize_vector_store()
     initialize_chat_database()
     initialize_sparse_store()
+
+    # Warm the local embedding model before the application becomes ready.
+    # This moves model download/initialization latency out of the first user
+    # request. If loading fails, fail startup instead of accepting requests that
+    # would fail on their first retrieval or document upload.
+    logger.info(
+        "Loading embedding model '%s' on device '%s'...",
+        MODEL_NAME,
+        DEVICE,
+    )
+    try:
+        await asyncio.to_thread(get_embedding_model)
+    except Exception:
+        logger.exception("Failed to load embedding model '%s'.", MODEL_NAME)
+        raise
+    logger.info("Embedding model '%s' is ready.", MODEL_NAME)
+
     yield
 
 
 app = FastAPI(
     title="Enterprise RAG API",
     description="A cloud-first, multi-tenant enterprise knowledge assistant backend.",
-    version="0.7.0",
+    version="0.8.0",
     lifespan=lifespan,
+)
+
+# Allow only explicitly configured browser origins. Bearer-token authentication
+# does not require credentialed cross-site cookies.
+CORS_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://127.0.0.1:5173,http://localhost:5173",
+    ).split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Accept", "Authorization", "Content-Type"],
+    max_age=600,
 )
 
 
@@ -330,7 +381,7 @@ def search_authorized_documents(data: RetrievalRequest, user: dict = Depends(get
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Dense retrieval failed for user %s", user["id"])
+        logger.exception("Hybrid retrieval failed for user %s", user["id"])
         raise HTTPException(status_code=503, detail="Retrieval is temporarily unavailable.") from exc
 
 
@@ -356,6 +407,50 @@ def chat(data: ChatRequest, user: dict = Depends(get_current_user)) -> dict:
             status_code=502,
             detail="The assistant could not complete this response. Check server logs and Groq availability.",
         ) from exc
+
+
+@app.post("/api/v1/chat/stream")
+def stream_chat(data: ChatRequest, user: dict = Depends(get_current_user)) -> StreamingResponse:
+    """Stream a grounded answer as Server-Sent Events (SSE).
+
+    Authorization, retrieval and model configuration happen before the response
+    starts, so ordinary request failures still use normal HTTP status codes.
+    Once streaming begins, generation/persistence failures are sent as an SSE
+    ``error`` event because the HTTP response has already been committed.
+    """
+    try:
+        prepared = prepare_streaming_answer(
+            query=data.message,
+            user=user,
+            top_k=data.top_k,
+            session_id=data.conversation_id,
+        )
+    except ChatSessionNotFound as exc:
+        raise HTTPException(status_code=404, detail="Chat session not found.") from exc
+    except LLMConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Chat preparation failed for user %s", user["id"])
+        raise HTTPException(
+            status_code=502,
+            detail="The assistant could not prepare this response. Check retrieval services and server logs.",
+        ) from exc
+
+    def event_stream():
+        for event in stream_prepared_answer(prepared):
+            payload = json.dumps(event["data"], ensure_ascii=False, separators=(",", ":"))
+            yield f"event: {event['event']}\ndata: {payload}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/v1/chat/sessions")

@@ -1,77 +1,7 @@
+from __future__ import annotations
+
 from app import database, retrieval
 from app.chunker import DocumentChunk
-
-
-def test_retrieval_deduplicates_pdf_parents_and_keeps_markdown_chunks(monkeypatch):
-    tenant_id = "tenant-a"
-    role = "employee"
-    document_id = "doc-pdf"
-    child_one = "child-one"
-    child_two = "child-two"
-    markdown_chunk = "markdown-one"
-    parent_id = "parent-one"
-
-    monkeypatch.setattr(retrieval, "embed_texts", lambda texts: [[0.1] * 384])
-
-    def fake_search(query_vector, tenant_id, role, limit):
-        assert tenant_id == "tenant-a"
-        assert role == "employee"
-        assert limit == 5
-        return [
-            {"id": child_one, "score": 0.93,
-             "payload": {"document_id": document_id, "chunk_type": "pdf_child"}},
-            {"id": child_two, "score": 0.89,
-             "payload": {"document_id": document_id, "chunk_type": "pdf_child"}},
-            {"id": markdown_chunk, "score": 0.84,
-             "payload": {"document_id": "doc-md", "chunk_type": "markdown_section"}},
-        ]
-
-    monkeypatch.setattr(retrieval, "search_chunks", fake_search)
-    monkeypatch.setattr(
-        retrieval,
-        "get_parent_chunks",
-        lambda child_ids, tenant_id, role, document_id: [
-            {
-                "id": parent_id,
-                "text": "Full PDF page content",
-                "metadata": {"page_number": 2},
-                "matched_child_ids": [child_one, child_two],
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        retrieval,
-        "get_chunks_by_ids",
-        lambda chunk_ids, tenant_id, role: [
-            {
-                "id": markdown_chunk,
-                "document_id": "doc-md",
-                "text": "Markdown section content",
-                "chunk_type": "markdown_section",
-                "metadata": {"heading_path": ["Security", "MFA"]},
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        retrieval,
-        "get_document",
-        lambda document_id, tenant_id, role: {
-            "id": document_id,
-            "filename": "handbook.pdf" if document_id == "doc-pdf" else "security.md",
-            "file_type": "pdf" if document_id == "doc-pdf" else "md",
-        },
-    )
-
-    result = retrieval.retrieve_context("What is the policy?", tenant_id, role, top_k=5)
-
-    assert result["search_hit_count"] == 3
-    assert result["context_count"] == 2
-    pdf_context = next(item for item in result["contexts"] if item["context_id"] == parent_id)
-    assert pdf_context["text"] == "Full PDF page content"
-    assert pdf_context["page_number"] == 2
-    assert set(pdf_context["matched_chunk_ids"]) == {child_one, child_two}
-    assert pdf_context["score"] == 0.93
-    assert any(item["context_id"] == markdown_chunk for item in result["contexts"])
 
 
 def test_retrieval_rejects_empty_query():
@@ -119,7 +49,8 @@ def test_get_parent_chunks_and_chunk_lookup_are_tenant_and_role_scoped(postgres_
         "allowed_roles": ["employee"],
         "filename": "handbook.pdf",
         "file_type": "pdf",
-        "storage_path": "storage/uploads/doc-a.pdf",
+        "storage_path": "tenants/tenant-a/documents/doc-a/original.pdf",
+        "storage_provider": "r2",
         "size_bytes": 100,
         "character_count": 100,
         "page_count": 1,

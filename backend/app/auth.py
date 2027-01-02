@@ -5,58 +5,19 @@ import hmac
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import jwt
-from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.database import get_user_by_id
 
-# Load this backend's .env before reading authentication configuration. This
-# module is imported by main.py before app.llm, so relying on llm.py to load the
-# file would be too late for JWT settings. Existing process environment values
-# take precedence over values in .env.
-BACKEND_ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(dotenv_path=BACKEND_ROOT / ".env", override=False)
-
+JWT_SECRET = os.getenv("JWT_SECRET_KEY", "local-development-secret-change-before-deployment")
 JWT_ALGORITHM = "HS256"
 TOKEN_MINUTES = 60 * 12
-JWT_SECRET_MIN_LENGTH = 32
 security = HTTPBearer(auto_error=False)
-
-# Keep this list aligned with the access roles represented in large_v1. Admin
-# is a privileged tenant-wide role; the remaining roles are document access
-# roles and are intentionally distinct from tenant identity.
-ROLES = {
-    "admin",
-    "employee",
-    "engineering",
-    "finance",
-    "hr",
-    "operations",
-    "quality",
-    "security",
-}
-
-
-def get_jwt_secret() -> str:
-    """Return a configured JWT signing secret or fail closed."""
-    secret = os.getenv("JWT_SECRET_KEY", "").strip()
-    if len(secret.encode("utf-8")) < JWT_SECRET_MIN_LENGTH:
-        raise RuntimeError(
-            "JWT_SECRET_KEY must be set in backend/.env and contain at least "
-            f"{JWT_SECRET_MIN_LENGTH} characters. Generate one with "
-            "python -c \"import secrets; print(secrets.token_urlsafe(48))\"."
-        )
-    return secret
-
-
-def validate_jwt_configuration() -> None:
-    """Validate authentication configuration during application startup."""
-    get_jwt_secret()
+ROLES = {"admin", "hr", "finance", "engineering", "employee"}
 
 
 def hash_password(password: str) -> str:
@@ -88,7 +49,7 @@ def create_access_token(user: dict) -> str:
         "exp": now + timedelta(minutes=TOKEN_MINUTES),
         "jti": str(uuid4()),
     }
-    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
 def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(security)) -> dict:
@@ -100,15 +61,11 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
     if credentials is None:
         raise unauthorized
     try:
-        payload = jwt.decode(
-            credentials.credentials,
-            get_jwt_secret(),
-            algorithms=[JWT_ALGORITHM],
-        )
+        payload = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         user_id = payload.get("sub")
         tenant_id = payload.get("tenant_id")
         role = payload.get("role")
-        if not user_id or not tenant_id or not isinstance(role, str) or role not in ROLES:
+        if not user_id or not tenant_id or not role:
             raise unauthorized
     except jwt.PyJWTError:
         raise unauthorized

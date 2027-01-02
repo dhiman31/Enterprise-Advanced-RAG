@@ -203,3 +203,33 @@ def test_upload_failure_rolls_back_r2_object(monkeypatch):
 
     assert response.status_code == 503
     assert main._test_r2_objects == {}
+
+
+def test_streaming_chat_endpoint_returns_sse_events(monkeypatch):
+    from types import SimpleNamespace
+
+    token, _ = register_and_login("Acme Streaming", "acme-streaming", "stream@acme.test")
+    monkeypatch.setattr(
+        main,
+        "prepare_streaming_answer",
+        lambda **kwargs: SimpleNamespace(conversation_id="conversation-stream"),
+    )
+
+    def fake_events(_prepared):
+        yield {"event": "metadata", "data": {"conversation_id": "conversation-stream", "sources": []}}
+        yield {"event": "token", "data": {"content": "Hello "}}
+        yield {"event": "token", "data": {"content": "from Atlas."}}
+        yield {"event": "complete", "data": {"conversation_id": "conversation-stream", "answer": "Hello from Atlas."}}
+
+    monkeypatch.setattr(main, "stream_prepared_answer", fake_events)
+    response = client.post(
+        "/api/v1/chat/stream",
+        headers=auth(token),
+        json={"message": "Please stream an answer", "top_k": 5},
+    )
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert "event: metadata" in response.text
+    assert 'event: token\ndata: {"content":"Hello "}' in response.text
+    assert "event: complete" in response.text
