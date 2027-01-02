@@ -1,9 +1,12 @@
 .venv/
+venv/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.py[cod]
 .env
+.env.*
+!.env.example
 storage/uploads/*
 !storage/uploads/.gitkeep
 storage/*.db
@@ -15,3 +18,8 @@ evaluation/*
 storage/chat_history.sqlite3
 storage/chat_history.sqlite3-shm
 storage/chat_history.sqlite3-wal
+*.pyo
+*.sqlite
+*.sqlite3
+*.db
+storage/
