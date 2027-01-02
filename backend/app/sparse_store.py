@@ -3,18 +3,30 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SPARSE_DB_PATH = BASE_DIR / "storage" / "sparse_index.sqlite3"
 TOKEN_RE = re.compile(r"[A-Za-z0-9_]+", re.UNICODE)
 
+@contextmanager
 def _connect():
+    """Yield a SQLite connection and always close its file handle.
+
+    sqlite3.Connection's context manager commits/rolls back transactions; it
+    does NOT close the connection. Explicitly closing matters on Windows,
+    where TemporaryDirectory cleanup can fail while SQLite still has a handle.
+    """
     SPARSE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(SPARSE_DB_PATH, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=30000")
-    return db
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
 
 def initialize_sparse_store():
     with _connect() as db:
