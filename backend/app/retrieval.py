@@ -145,6 +145,7 @@ def retrieve_context(query: str, tenant_id: str, role: str, top_k: int = 5) -> d
         "fused_candidate_count": len(fused_hits),
         "authorized_context_count": len(authorized),
         "reranker_candidate_count": len(shortlist),
+        "search_hit_count": len(dense_hits) + len(sparse_hits),
         "reranker_status": status, "reranker": reranker_info,
         "context_count": len(final_contexts), "contexts": final_contexts,
     }

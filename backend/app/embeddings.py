@@ -2,7 +2,6 @@
 
 from typing import Sequence
 
-
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 EMBEDDING_DIMENSION = 384
 EMBEDDING_BATCH_SIZE = 32
@@ -16,12 +15,34 @@ def get_embedding_model():
     global _model
 
     if _model is None:
-        # Import lazily so the API can start without loading PyTorch immediately.
+        # Import lazily so modules can be imported without initializing PyTorch.
         from sentence_transformers import SentenceTransformer
 
         _model = SentenceTransformer(MODEL_NAME, device=DEVICE)
 
     return _model
+
+
+def initialize_embedding_model() -> None:
+    """Load model weights and run a small warm-up inference during API startup."""
+    model = get_embedding_model()
+
+    warmup_vectors = model.encode(
+        ["embedding startup warmup"],
+        batch_size=1,
+        show_progress_bar=False,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+    )
+
+    if len(warmup_vectors) != 1:
+        raise RuntimeError("Embedding model startup warm-up returned an unexpected result.")
+
+    if len(warmup_vectors[0]) != EMBEDDING_DIMENSION:
+        raise RuntimeError(
+            f"Expected {EMBEDDING_DIMENSION} dimensions during startup, "
+            f"received {len(warmup_vectors[0])}."
+        )
 
 
 def embed_texts(texts: Sequence[str]) -> list[list[float]]:

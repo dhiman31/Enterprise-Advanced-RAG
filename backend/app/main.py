@@ -18,6 +18,7 @@ from app.auth import (
     get_current_user,
     hash_password,
     require_admin,
+    validate_jwt_configuration,
     verify_password,
 )
 from app.chat_service import ChatSessionNotFound, answer_question
@@ -41,7 +42,12 @@ from app.database import (
     save_document_and_chunks,
 )
 from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
-from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
+from app.embeddings import (
+    EMBEDDING_DIMENSION,
+    MODEL_NAME,
+    embed_texts,
+    initialize_embedding_model,
+)
 from app.llm import LLMConfigurationError
 from app.retrieval import retrieve_context
 from app.vector_store import (
@@ -92,9 +98,17 @@ class ChatRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Do not start an authenticated API with a known/default JWT secret.
+    validate_jwt_configuration()
     initialize_database()
     initialize_vector_store()
     initialize_chat_database()
+
+    # Load model weights and warm up inference before accepting user requests.
+    logger.info("Loading embedding model: %s", MODEL_NAME)
+    initialize_embedding_model()
+    logger.info("Embedding model is ready.")
+
     yield
 
 
@@ -180,8 +194,12 @@ def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> d
 
 
 @app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
-def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = Form(...), user: dict = Depends(get_current_user)) -> dict:
-    """Upload a document; tenant identity always comes from the access token."""
+def upload_document(
+    file: UploadFile = File(...),
+    allowed_roles: list[str] = Form(...),
+    admin: dict = Depends(require_admin),
+) -> dict:
+    """Allow tenant administrators to upload and assign document access roles."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="A filename is required.")
     extension = Path(file.filename).suffix.lower()
@@ -222,8 +240,8 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
         except ValueError:
             storage_path = stored_path.as_posix()
         document = {
-            "id": document_id, "tenant_id": user["tenant_id"],
-            "tenant_name": user["tenant_name"], "uploaded_by": user["id"],
+            "id": document_id, "tenant_id": admin["tenant_id"],
+            "tenant_name": admin["tenant_name"], "uploaded_by": admin["id"],
             "allowed_roles": allowed_roles, "filename": filename, "file_type": file_type,
             "storage_path": storage_path, "size_bytes": len(contents),
             "character_count": len(parsed.text),
@@ -235,12 +253,12 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
         vectors_may_exist = bool(searchable_chunks)
         vector_count = upsert_document_chunks(
             document_id=document_id, filename=filename, file_type=file_type,
-            tenant_id=user["tenant_id"], tenant_name=user["tenant_name"],
+            tenant_id=admin["tenant_id"], tenant_name=admin["tenant_name"],
             allowed_roles=allowed_roles, chunks=searchable_chunks, vectors=vectors,
         )
         index_document_chunks(
             document_id=document_id,
-            tenant_id=user["tenant_id"],
+            tenant_id=admin["tenant_id"],
             allowed_roles=allowed_roles,
             filename=filename,
             file_type=file_type,
@@ -252,13 +270,13 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         if vectors_may_exist:
-            delete_document_vectors(document_id, user["tenant_id"])
+            delete_document_vectors(document_id, admin["tenant_id"])
         stored_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         if vectors_may_exist:
             try:
-                delete_document_vectors(document_id, user["tenant_id"])
+                delete_document_vectors(document_id, admin["tenant_id"])
             except Exception:
                 pass
         stored_path.unlink(missing_ok=True)
@@ -266,7 +284,7 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
 
     return {
         "document_id": document_id, "filename": filename, "file_type": file_type,
-        "tenant_id": user["tenant_id"], "tenant_name": user["tenant_name"],
+        "tenant_id": admin["tenant_id"], "tenant_name": admin["tenant_name"],
         "allowed_roles": allowed_roles, "chunk_count": len(chunks),
         "embedded_chunk_count": vector_count, "embedding_model": MODEL_NAME,
         "embedding_dimension": EMBEDDING_DIMENSION, "vector_collection": COLLECTION_NAME,
