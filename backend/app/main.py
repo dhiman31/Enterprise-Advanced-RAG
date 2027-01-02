@@ -5,11 +5,13 @@ import logging
 from hashlib import sha256
 from pathlib import Path
 import mimetypes
+import os
 from urllib.parse import quote
 from uuid import uuid4
 import psycopg
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -25,7 +27,6 @@ from app.auth import (
     get_current_user,
     hash_password,
     require_admin,
-    validate_jwt_configuration,
     verify_password,
 )
 from app.chat_service import ChatSessionNotFound, answer_question
@@ -48,7 +49,6 @@ from app.database import (
     list_documents,
     save_document_and_chunks,
 )
-<<<<<<< HEAD
 from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document_bytes
 from app.object_storage import (
     ObjectStorageError,
@@ -58,15 +58,6 @@ from app.object_storage import (
     upload_object,
 )
 from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
-=======
-from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
-from app.embeddings import (
-    EMBEDDING_DIMENSION,
-    MODEL_NAME,
-    embed_texts,
-    initialize_embedding_model,
-)
->>>>>>> 1bfd9c9cb79706c034f7a9f62445970321b8da08
 from app.llm import LLMConfigurationError
 from app.retrieval import retrieve_context
 from app.vector_store import (
@@ -115,7 +106,6 @@ class ChatRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-<<<<<<< HEAD
     # Fail fast when deployed without R2 credentials instead of accepting uploads
     # that can never be durably stored. This check does not make a network call.
     check_r2_configuration()
@@ -123,19 +113,6 @@ async def lifespan(_: FastAPI):
     initialize_vector_store()
     initialize_chat_database()
     initialize_sparse_store()
-=======
-    # Do not start an authenticated API with a known/default JWT secret.
-    validate_jwt_configuration()
-    initialize_database()
-    initialize_vector_store()
-    initialize_chat_database()
-
-    # Load model weights and warm up inference before accepting user requests.
-    logger.info("Loading embedding model: %s", MODEL_NAME)
-    initialize_embedding_model()
-    logger.info("Embedding model is ready.")
-
->>>>>>> 1bfd9c9cb79706c034f7a9f62445970321b8da08
     yield
 
 
@@ -144,6 +121,25 @@ app = FastAPI(
     description="A cloud-first, multi-tenant enterprise knowledge assistant backend.",
     version="0.7.0",
     lifespan=lifespan,
+)
+
+# Allow only explicitly configured browser origins. Bearer-token authentication
+# does not require credentialed cross-site cookies.
+CORS_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://127.0.0.1:5173,http://localhost:5173",
+    ).split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Accept", "Authorization", "Content-Type"],
+    max_age=600,
 )
 
 
@@ -221,17 +217,8 @@ def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> d
 
 
 @app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
-<<<<<<< HEAD
 def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = Form(...), user: dict = Depends(get_current_user)) -> dict:
     """Parse in memory and persist the original document privately in Cloudflare R2."""
-=======
-def upload_document(
-    file: UploadFile = File(...),
-    allowed_roles: list[str] = Form(...),
-    admin: dict = Depends(require_admin),
-) -> dict:
-    """Allow tenant administrators to upload and assign document access roles."""
->>>>>>> 1bfd9c9cb79706c034f7a9f62445970321b8da08
     if not file.filename:
         raise HTTPException(status_code=400, detail="A filename is required.")
     extension = Path(file.filename).suffix.lower()
@@ -269,39 +256,22 @@ def upload_document(
             "pdf": "recursive_parent_child", "md": "structural_heading",
             "txt": "recursive_text", "docx": "recursive_text",
         }
-<<<<<<< HEAD
         content_type = file.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
         # Upload original first. Every later failure attempts compensating cleanup.
         object_uploaded = True  # A failed response can still mean the remote write succeeded.
         upload_object(object_key, contents, content_type, checksum)
-=======
-        try:
-            storage_path = stored_path.relative_to(BASE_DIR).as_posix()
-        except ValueError:
-            storage_path = stored_path.as_posix()
-        document = {
-            "id": document_id, "tenant_id": admin["tenant_id"],
-            "tenant_name": admin["tenant_name"], "uploaded_by": admin["id"],
-            "allowed_roles": allowed_roles, "filename": filename, "file_type": file_type,
-            "storage_path": storage_path, "size_bytes": len(contents),
-            "character_count": len(parsed.text),
-            "page_count": len(parsed.page_texts) if parsed.page_texts is not None else None,
-            "chunking_strategy": strategies[file_type],
-            "checksum_sha256": sha256(contents).hexdigest(), "status": "processed",
-        }
->>>>>>> 1bfd9c9cb79706c034f7a9f62445970321b8da08
 
         vectors_may_exist = bool(searchable_chunks)
         vector_count = upsert_document_chunks(
             document_id=document_id, filename=filename, file_type=file_type,
-            tenant_id=admin["tenant_id"], tenant_name=admin["tenant_name"],
+            tenant_id=user["tenant_id"], tenant_name=user["tenant_name"],
             allowed_roles=allowed_roles, chunks=searchable_chunks, vectors=vectors,
         )
         sparse_indexed = True  # Also clean up if the index write partially succeeds then raises.
         index_document_chunks(
             document_id=document_id,
-            tenant_id=admin["tenant_id"],
+            tenant_id=user["tenant_id"],
             allowed_roles=allowed_roles,
             filename=filename,
             file_type=file_type,
@@ -326,7 +296,6 @@ def upload_document(
         )
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
-<<<<<<< HEAD
         _rollback_document_upload(
             document_id, user["tenant_id"], object_key, object_uploaded,
             vectors_may_exist, sparse_indexed,
@@ -339,24 +308,10 @@ def upload_document(
         )
         logger.exception("Document upload failed for tenant %s", user["tenant_id"])
         raise HTTPException(status_code=503, detail="Document processing or cloud storage failed.") from exc
-=======
-        if vectors_may_exist:
-            delete_document_vectors(document_id, admin["tenant_id"])
-        stored_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        if vectors_may_exist:
-            try:
-                delete_document_vectors(document_id, admin["tenant_id"])
-            except Exception:
-                pass
-        stored_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=503, detail="Document processing or storage failed.") from exc
->>>>>>> 1bfd9c9cb79706c034f7a9f62445970321b8da08
 
     return {
         "document_id": document_id, "filename": filename, "file_type": file_type,
-        "tenant_id": admin["tenant_id"], "tenant_name": admin["tenant_name"],
+        "tenant_id": user["tenant_id"], "tenant_name": user["tenant_name"],
         "allowed_roles": allowed_roles, "chunk_count": len(chunks),
         "embedded_chunk_count": vector_count, "embedding_model": MODEL_NAME,
         "embedding_dimension": EMBEDDING_DIMENSION, "vector_collection": COLLECTION_NAME,

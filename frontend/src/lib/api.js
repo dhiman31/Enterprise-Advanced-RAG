@@ -1,4 +1,5 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const API_BASE_MISSING_IN_PRODUCTION = import.meta.env.PROD && !API_BASE;
 
 export class ApiError extends Error {
   constructor(message, status = 0, payload = null) {
@@ -16,10 +17,16 @@ function getErrorMessage(payload, status) {
     return detail.map((item) => item.msg || JSON.stringify(item)).join(' · ');
   }
   if (detail && typeof detail === 'object') return JSON.stringify(detail);
-  return `Request failed (${status}). Check that the backend is running.`;
+  return `Request failed (${status}). Please try again or contact the workspace administrator.`;
 }
 
 export async function apiRequest(path, { token, method = 'GET', body, headers = {}, signal } = {}) {
+  if (API_BASE_MISSING_IN_PRODUCTION) {
+    throw new ApiError(
+      'The frontend is missing VITE_API_BASE_URL. Configure it to your HTTPS backend URL in the hosting provider and rebuild.',
+    );
+  }
+
   const requestHeaders = { Accept: 'application/json', ...headers };
   if (token) requestHeaders.Authorization = `Bearer ${token}`;
 
@@ -38,7 +45,7 @@ export async function apiRequest(path, { token, method = 'GET', body, headers = 
     });
   } catch (error) {
     if (error.name === 'AbortError') throw error;
-    throw new ApiError('Cannot reach the API. Start the FastAPI backend and try again.');
+    throw new ApiError('Cannot reach the API. Check the backend URL, backend availability, and CORS configuration.');
   }
 
   const contentType = response.headers.get('content-type') || '';

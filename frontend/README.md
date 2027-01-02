@@ -1,98 +1,114 @@
 # Atlas — Enterprise RAG Frontend
 
-A small React frontend for the existing FastAPI multi-tenant Enterprise RAG backend. It uses JavaScript (not TypeScript), Vite, and a local development proxy. There is no Docker requirement.
-
-## Features
-
-- Create a tenant and its first administrator, or sign in.
-- Restore a saved login token and validate it with `/api/v1/auth/me`.
-- Upload PDF, DOCX, TXT and Markdown files.
-- Select the roles allowed to retrieve each uploaded document.
-- View documents available to the signed-in user's role; tenant admins can delete documents.
-- Ask grounded questions, browse prior conversations, and inspect answer sources.
-- Test retrieval independently from LLM generation and inspect retrieved text and scores.
-- Show API connectivity and useful backend error messages.
+React 18 + Vite frontend for the multi-tenant FastAPI Enterprise RAG backend. This project does not require Docker.
 
 ## Requirements
 
 - Node.js 20 or newer (Node.js 22 recommended).
-- The FastAPI backend running locally at `http://127.0.0.1:8000`.
-- A configured `GROQ_API_KEY` in the backend `.env` for generated answers. The API key must stay on the backend; it is not used by this frontend.
+- FastAPI backend reachable at `http://127.0.0.1:8000` for local development.
 
-## Run on Windows PowerShell
+## Local development (Windows PowerShell)
 
-Open two PowerShell terminals.
-
-### Terminal 1 — backend
-
-Change to the backend folder (the folder containing its `pyproject.toml`):
+Terminal 1 — backend:
 
 ```powershell
+# Run from the backend directory
 uv sync --group dev
 uv run python -m uvicorn app.main:app --reload
 ```
 
-The backend should be available at `http://127.0.0.1:8000`.
-
-### Terminal 2 — frontend
-
-Extract this frontend folder alongside your backend folder, open PowerShell inside `enterprise-rag-frontend`, and run:
+Terminal 2 — frontend:
 
 ```powershell
-npm install
+# Run from the frontend directory
+npm ci
+Copy-Item .env.example .env
 npm run dev
 ```
 
-Open the URL printed by Vite, normally `http://127.0.0.1:5173`.
+Open `http://127.0.0.1:5173`. The Vite development server proxies `/api/*` and `/health` to `VITE_PROXY_TARGET` (default `http://127.0.0.1:8000`).
 
-The Vite server proxies `/api/*` and `/health` to `http://127.0.0.1:8000`. This keeps local development same-origin and avoids requiring a CORS change in FastAPI.
+## Production deployment — Cloudflare Pages
 
-## Configure a different backend address
+The frontend is a static site. Deploy it to Cloudflare Pages with:
 
-Create a `.env` file in the frontend folder (copy `.env.example`) and change:
+- Framework preset: **Vite** (or none, with the same commands below).
+- Build command: `npm run build`.
+- Build output directory: `dist`.
+- Root directory: `frontend` (if the repository contains both `frontend/` and `backend/`).
+- Node version: `22` (set `NODE_VERSION=22` in Pages build environment variables if needed).
 
-```env
-VITE_PROXY_TARGET=http://127.0.0.1:8000
+Set this build-time environment variable in **Cloudflare Pages → Settings → Environment variables** for both Production and Preview as appropriate:
+
+```text
+VITE_API_BASE_URL=https://YOUR-DEPLOYED-FASTAPI-BACKEND
 ```
 
-Restart Vite after changing environment variables.
+Use the backend origin only: HTTPS, no trailing path, no `/api`, no credentials, no query string. Vite embeds `VITE_*` values into the browser bundle, so never put database passwords, JWT signing keys, R2 credentials, Groq keys, or other secrets in a `VITE_*` variable.
 
-For a separately hosted frontend, set `VITE_API_BASE_URL` to the backend origin and configure CORS on FastAPI to allow that frontend origin. Do not expose `GROQ_API_KEY` in any `VITE_*` variable.
+The production Vite build intentionally fails if `VITE_API_BASE_URL` is absent or invalid. This prevents accidentally publishing a frontend that sends requests to its own Pages domain instead of the API.
 
-## First-time use
+### Deploy without connecting GitHub
 
-1. Choose **New workspace** on the sign-in screen.
-2. Keep or change the suggested tenant name (`BluePeak Logistics`) and slug (`bluepeak-logistics`).
-3. Enter the administrator's name, email and a password of at least 10 characters.
-4. The frontend creates the tenant via `POST /api/v1/auth/register-tenant` and signs in via `POST /api/v1/auth/login`.
-5. Upload documents from **Documents**. The default access selection is `admin` only; deliberately add other roles if they should read the document.
-6. Test a query in **Retrieval lab**. Once relevant passages appear, use **Ask Atlas** to ask the LLM.
+From the frontend folder, install and build:
 
-A tenant slug and email must be unique. If registration reports a conflict, sign in with the existing administrator account instead.
+```powershell
+npm ci
+$env:VITE_API_BASE_URL = "https://YOUR-DEPLOYED-FASTAPI-BACKEND"
+npm run build
+```
 
-## Backend contract used by this frontend
+Install Wrangler if it is not already available, authenticate, then create/deploy the Pages project:
 
-The frontend intentionally follows the current backend routes and field names:
+```powershell
+npx wrangler login
+npx wrangler pages project create atlas-frontend
+npx wrangler pages deploy dist --project-name atlas-frontend
+```
+
+If the project already exists, omit `pages project create` and run only the deploy command. For repeatable production deploys, set `VITE_API_BASE_URL` in the build environment before every build; the Pages project environment variable is used for builds triggered by the connected build system, while a direct local Wrangler upload uses the local build output.
+
+## Required backend CORS configuration
+
+Because Cloudflare Pages and the API use different origins, FastAPI must allow the exact Pages origin. Configure the backend environment variable `CORS_ORIGINS` with comma-separated origins, for example:
+
+```text
+CORS_ORIGINS=https://atlas-frontend.pages.dev,https://app.yourdomain.com
+```
+
+For local development, the backend default should allow `http://127.0.0.1:5173` and `http://localhost:5173`. Do not use `*` for production. The frontend sends bearer tokens in the `Authorization` header; it does not use cross-site cookies.
+
+After the first Pages deployment, add the actual `https://<project>.pages.dev` origin to the backend's `CORS_ORIGINS` setting and redeploy/restart the backend.
+
+## API contract
+
+The UI calls these existing backend routes:
 
 | Purpose | Method and route |
 |---|---|
 | Health | `GET /health` |
 | Create tenant/admin | `POST /api/v1/auth/register-tenant` |
-| Login | `POST /api/v1/auth/login` |
-| Current user | `GET /api/v1/auth/me` |
-| Upload | `POST /api/v1/documents/upload` (`file`, repeated `allowed_roles` form fields) |
-| List documents | `GET /api/v1/documents` |
-| Delete document | `DELETE /api/v1/documents/{document_id}` |
-| Retrieval-only test | `POST /api/v1/retrieval/search` (`query`, `top_k`) |
-| Chat | `POST /api/v1/chat` (`message`, `conversation_id`, `top_k`) |
-| Conversation list/detail | `GET /api/v1/chat/sessions`, `GET /api/v1/chat/sessions/{id}` |
+| Login / current user | `POST /api/v1/auth/login`, `GET /api/v1/auth/me` |
+| Upload / list / delete documents | `/api/v1/documents...` |
+| Retrieval-only test | `POST /api/v1/retrieval/search` |
+| Chat | `POST /api/v1/chat` |
+| Conversation list/detail | `GET /api/v1/chat/sessions...` |
 
-The authenticated user's tenant and role are never sent as user-controlled request fields. The backend derives them from the bearer token.
+No WebSocket connection is currently used by this frontend; chat requests are regular HTTPS requests.
 
-## Notes
+## Security and production notes
 
-- The access token is stored in browser `localStorage` for this local development app. Sign out removes it. Do not treat this setup as a production authentication architecture without reviewing the browser threat model and deployment requirements.
-- Upload size is capped at 10 MB because that is the current backend limit.
-- The frontend does not validate whether a cited passage semantically supports every sentence. It displays the structured sources returned by the backend.
-- Chat requests are synchronous; large uploads or long model responses can take a little time. The UI disables duplicate submissions while a request is running.
-- This frontend does not alter the backend database, chunking, embedding model, Qdrant collection, or Groq configuration.
+- The frontend stores the bearer access token in browser `localStorage`. This is convenient for the current app, but JavaScript-accessible tokens are exposed if the page ever suffers an XSS vulnerability. Before a security-sensitive public launch, consider migrating authentication to Secure, HttpOnly, SameSite cookies with corresponding backend CSRF protection. Do not claim `localStorage` is equivalent to HttpOnly cookie storage.
+- Restrict backend CORS to the exact frontend origins. CORS is not authentication and does not replace tenant/role authorization in the backend.
+- Keep all backend secrets exclusively in the backend hosting environment.
+- Tenant registration is currently exposed by the backend API. Before a public launch, add signup controls/rate limits or an invitation flow if unrestricted workspace creation is not intended.
+- Upload size is currently capped at 10 MB by the backend.
+- Original files are uploaded to R2 through the backend; the browser does not receive R2 credentials or direct bucket access.
+- `public/_headers` adds baseline browser security headers. Review any future third-party scripts before introducing a restrictive Content-Security-Policy.
+
+## Troubleshooting
+
+- **CORS error:** Ensure `CORS_ORIGINS` contains the exact scheme + hostname of the Pages site (no path, no trailing slash), then restart/redeploy the backend.
+- **API unavailable:** Confirm `VITE_API_BASE_URL` is the HTTPS backend origin and that `https://.../health` returns `{"status":"ok"}`.
+- **Wrong API after editing variables:** Vite embeds environment variables at build time. Rebuild and redeploy after changing `VITE_API_BASE_URL`.
+- **401:** The stored access token may have expired. Sign out and sign in again.

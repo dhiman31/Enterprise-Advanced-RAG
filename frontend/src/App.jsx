@@ -99,7 +99,7 @@ function AuthScreen({ onAuthenticated }) {
             <div><Sparkles size={17} /><span>Answers with source references</span></div>
           </div>
         </div>
-        <div className="story-footer"><span className="status-dot" /> LOCAL WORKSPACE <span className="footer-separator">/</span> GROQ-POWERED ANSWERS</div>
+        <div className="story-footer"><span className="status-dot" /> PRIVATE WORKSPACE <span className="footer-separator">/</span> GROQ-POWERED ANSWERS</div>
       </section>
 
       <section className="auth-panel">
@@ -184,7 +184,7 @@ function Sidebar({ page, setPage, user, conversations, activeId, onNewChat, onSe
         ))}
       </div>}
       <div className="sidebar-bottom">
-        <div className="sidebar-status"><span className="status-dot" /><span>API connection managed locally</span></div>
+        <div className="sidebar-status"><span className="status-dot" /><span>API connection checked live</span></div>
         <div className="user-card">
           <div className="user-avatar">{initials(user.full_name)}</div>
           <div className="user-meta"><strong>{user.full_name}</strong><span>{user.role} · {user.email}</span></div>
