@@ -9,6 +9,10 @@ import {
   X, Zap,
 } from 'lucide-react';
 import { apiRequest, formatBytes, formatDate } from './lib/api.js';
+import {
+  clearCachedConversations, deleteCachedConversationsNotIn, getAccountCacheKey,
+  getCachedConversations, putCachedConversation,
+} from './lib/conversationCache.js';
 
 const TOKEN_KEY = 'atlas_access_token';
 const ROLE_OPTIONS = ['admin', 'engineering', 'employee', 'hr', 'finance'];
@@ -177,7 +181,7 @@ function Sidebar({ page, setPage, user, conversations, activeId, onNewChat, onSe
         <button className="icon-button small" aria-label="Toggle chat history" onClick={() => setHistoryOpen((open) => !open)}><ChevronDown size={15} className={historyOpen ? '' : 'rotated'} /></button>
       </div>
       {historyOpen && <div className="conversation-list">
-        {conversations.length === 0 ? <div className="empty-history">Your conversations will appear here.</div> : conversations.slice(0, 12).map((conversation) => (
+        {conversations.length === 0 ? <div className="empty-history">Your conversations will appear here.</div> : conversations.map((conversation) => (
           <button key={conversation.id} className={`conversation-link ${activeId === conversation.id ? 'active' : ''}`} title={conversation.title} onClick={() => onSelectConversation(conversation.id)}>
             <MessageSquare size={14} /><span>{conversation.title || 'New conversation'}</span>
           </button>
@@ -325,7 +329,7 @@ function SourceList({ sources = [] }) {
   return <div className="message-sources"><button className="sources-toggle" onClick={() => setExpanded((value) => !value)}><FileText size={14} /> {sources.length} {sources.length === 1 ? 'source' : 'sources'} used <ChevronDown size={13} className={expanded ? 'rotated' : ''} /></button>{expanded && <div className="sources-list">{sources.map((source, index) => <div className="source-item" key={`${source.source_id || 'source'}-${source.document_id || index}`}><span className="source-index">{source.source_id || `S${index + 1}`}</span><div><strong>{source.filename || `Document ${String(source.document_id || '').slice(0, 8)}`}</strong><span>{source.page_number ? `Page ${source.page_number}` : Array.isArray(source.heading_path) ? source.heading_path.join(' / ') : source.file_type?.toUpperCase() || 'Indexed passage'}</span>{source.snippet && <p>{source.snippet}</p>}</div></div>)}</div>}</div>;
 }
 
-function ChatPage({ token, conversations, activeId, setActiveId, onNewChat, refreshConversations }) {
+function ChatPage({ token, conversations, activeId, setActiveId, onNewChat, refreshConversations, conversationMessages, ensureConversationLoaded, cacheConversationMessages }) {
   const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState('');
   const [topK, setTopK] = useState(5);
@@ -335,23 +339,31 @@ function ChatPage({ token, conversations, activeId, setActiveId, onNewChat, refr
   const [showSettings, setShowSettings] = useState(false);
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
-  const skipNextHistoryLoad = useRef(null);
-
   useEffect(() => {
     let alive = true;
-    if (!activeId) { setMessages([]); return () => { alive = false; }; }
-    if (skipNextHistoryLoad.current === activeId) {
-      skipNextHistoryLoad.current = null;
+    if (!activeId) {
+      setMessages([]);
+      setLoadingHistory(false);
       return () => { alive = false; };
     }
+
+    // A conversation already hydrated into app state is displayed immediately.
+    // Selecting it again never triggers another network request.
+    if (Object.prototype.hasOwnProperty.call(conversationMessages, activeId)) {
+      setMessages(conversationMessages[activeId] || []);
+      setLoadingHistory(false);
+      setError('');
+      return () => { alive = false; };
+    }
+
     setLoadingHistory(true);
     setError('');
-    apiRequest(`/api/v1/chat/sessions/${activeId}`, { token })
-      .then((result) => { if (alive) setMessages(result.messages || []); })
+    ensureConversationLoaded(activeId)
+      .then((loadedMessages) => { if (alive) setMessages(loadedMessages || []); })
       .catch((err) => { if (alive) setError(err.message); })
       .finally(() => { if (alive) setLoadingHistory(false); });
     return () => { alive = false; };
-  }, [activeId, token]);
+  }, [activeId, conversationMessages, ensureConversationLoaded]);
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, sending]);
 
@@ -362,21 +374,29 @@ function ChatPage({ token, conversations, activeId, setActiveId, onNewChat, refr
     setQuestion('');
     setError('');
     setSending(true);
-    setMessages((current) => [...current, { role: 'user', content: clean, id: `local-${Date.now()}` }]);
+    const optimisticMessages = [
+      ...messages,
+      { role: 'user', content: clean, id: `local-${Date.now()}` },
+    ];
+    setMessages(optimisticMessages);
     try {
       const result = await apiRequest('/api/v1/chat', {
         token,
         method: 'POST',
         body: { message: clean, conversation_id: activeId || null, top_k: topK },
       });
-      if (!activeId) skipNextHistoryLoad.current = result.conversation_id;
-      setActiveId(result.conversation_id);
-      setMessages((current) => [...current, {
+      const conversationId = result.conversation_id;
+      const completedMessages = [...optimisticMessages, {
         role: 'assistant', content: result.answer, sources: result.sources || [],
         sufficient_evidence: result.sufficient_evidence, retrieval: result.retrieval,
         citation_status: result.citation_status, id: `answer-${Date.now()}`,
-      }]);
-      refreshConversations();
+      }];
+      setMessages(completedMessages);
+      await cacheConversationMessages(conversationId, completedMessages);
+      setActiveId(conversationId);
+      const refreshed = await refreshConversations();
+      const session = Array.isArray(refreshed) ? refreshed.find((item) => item.id === conversationId) : null;
+      if (session) await cacheConversationMessages(conversationId, completedMessages, session);
     } catch (err) {
       // The backend may have persisted the user turn before the model failed.
       // Keep the question visible and refresh the conversation list for recovery.
@@ -470,12 +490,40 @@ export default function App() {
   const [page, setPage] = useState('overview');
   const [documents, setDocuments] = useState([]);
   const [conversations, setConversations] = useState([]);
+  const [conversationMessages, setConversationMessages] = useState({});
   const [activeId, setActiveId] = useState(null);
   const [apiHealthy, setApiHealthy] = useState(null);
+  const conversationMessagesRef = useRef({});
+  const conversationLoadPromises = useRef(new Map());
+  const historySyncPromises = useRef(new Map());
+  const conversationsRef = useRef(conversations);
+  const accountCacheKeyRef = useRef(null);
+
+  // Keep refs synchronized so asynchronous preload workers always see the latest cache.
+  conversationMessagesRef.current = conversationMessages;
+  conversationsRef.current = conversations;
+  accountCacheKeyRef.current = getAccountCacheKey(user);
 
   const logout = useCallback(() => {
+    const accountKey = accountCacheKeyRef.current;
+    // Prevent any in-flight preload from writing new private data after logout.
+    accountCacheKeyRef.current = null;
+    if (accountKey) {
+      clearCachedConversations(accountKey).catch((error) => {
+        console.warn('Could not clear this account conversation cache:', error);
+      });
+    }
     localStorage.removeItem(TOKEN_KEY);
-    setToken(''); setUser(null); setDocuments([]); setConversations([]); setActiveId(null); setPage('overview');
+    setToken('');
+    setUser(null);
+    setDocuments([]);
+    setConversations([]);
+    setConversationMessages({});
+    conversationMessagesRef.current = {};
+    conversationLoadPromises.current.clear();
+    historySyncPromises.current.clear();
+    setActiveId(null);
+    setPage('overview');
   }, []);
 
   useEffect(() => {
@@ -504,26 +552,174 @@ export default function App() {
   }, [token]);
 
   const refreshConversations = useCallback(async () => {
-    if (!token) return;
+    if (!token) return [];
     try {
       const result = await apiRequest('/api/v1/chat/sessions', { token });
       const items = result.sessions || [];
       setConversations(items);
       return items;
-    } catch { /* chat view reports request errors */ return []; }
+    } catch {
+      // Keep the IndexedDB-backed history visible when the API is temporarily unavailable.
+      return [];
+    }
   }, [token]);
+
+  const cacheConversationMessages = useCallback(async (conversationId, messages, sessionOverride = null) => {
+    if (!conversationId) return;
+    const nextMessages = Array.isArray(messages) ? messages : [];
+    const nextMap = {
+      ...conversationMessagesRef.current,
+      [conversationId]: nextMessages,
+    };
+    conversationMessagesRef.current = nextMap;
+    setConversationMessages(nextMap);
+
+    const accountKey = accountCacheKeyRef.current;
+    if (!accountKey) return;
+    const session = sessionOverride
+      || conversationsRef.current.find((item) => item.id === conversationId)
+      || { id: conversationId, title: 'New conversation' };
+    try {
+      await putCachedConversation(accountKey, session, nextMessages);
+    } catch (error) {
+      // In-memory navigation remains functional even when browser storage is unavailable.
+      console.warn('Could not persist this conversation in IndexedDB:', error);
+    }
+  }, []);
+
+  const ensureConversationLoaded = useCallback((conversationId, sessionMeta = null, force = false) => {
+    if (!conversationId) return Promise.resolve([]);
+    const currentMap = conversationMessagesRef.current;
+    if (!force && Object.prototype.hasOwnProperty.call(currentMap, conversationId)) {
+      return Promise.resolve(currentMap[conversationId] || []);
+    }
+    if (conversationLoadPromises.current.has(conversationId)) {
+      return conversationLoadPromises.current.get(conversationId);
+    }
+
+    const request = apiRequest(`/api/v1/chat/sessions/${conversationId}`, { token })
+      .then(async (result) => {
+        const serverMessages = result.messages || [];
+        // Preserve client-only metadata (such as source cards) for matching messages.
+        const cachedMessages = conversationMessagesRef.current[conversationId] || [];
+        const unmatched = [...cachedMessages];
+        const mergedMessages = serverMessages.map((message) => {
+          const cachedIndex = unmatched.findIndex((candidate) => (
+            candidate.role === message.role && candidate.content === message.content
+          ));
+          const cached = cachedIndex >= 0 ? unmatched.splice(cachedIndex, 1)[0] : {};
+          return {
+            ...cached,
+            ...message,
+            sources: message.sources || cached.sources || [],
+            sufficient_evidence: message.sufficient_evidence ?? cached.sufficient_evidence,
+            retrieval: message.retrieval ?? cached.retrieval,
+            citation_status: message.citation_status ?? cached.citation_status,
+          };
+        });
+        await cacheConversationMessages(conversationId, mergedMessages, sessionMeta);
+        return mergedMessages;
+      })
+      .finally(() => conversationLoadPromises.current.delete(conversationId));
+
+    conversationLoadPromises.current.set(conversationId, request);
+    return request;
+  }, [token, cacheConversationMessages]);
+
+  const loadConversationHistory = useCallback(async () => {
+    const accountKey = accountCacheKeyRef.current;
+    if (!token || !accountKey) return [];
+    if (historySyncPromises.current.has(accountKey)) {
+      return historySyncPromises.current.get(accountKey);
+    }
+
+    const syncPromise = (async () => {
+      // Hydrate immediately from the local browser cache. This also supports
+      // temporarily offline access to conversations that were previously opened.
+      let cachedRecords = [];
+      try {
+        cachedRecords = await getCachedConversations(accountKey);
+        const cachedSummaries = cachedRecords
+          .map((record) => record.session)
+          .filter((session) => session?.id)
+          .sort((left, right) => new Date(right.updated_at || right.created_at || 0) - new Date(left.updated_at || left.created_at || 0));
+        const cachedMap = Object.fromEntries(
+          cachedRecords.filter((record) => record?.id).map((record) => [record.id, record.messages || []]),
+        );
+        setConversations(cachedSummaries);
+        conversationMessagesRef.current = cachedMap;
+        setConversationMessages(cachedMap);
+      } catch (error) {
+        console.warn('Could not read the browser conversation cache:', error);
+      }
+
+      // Load the full session index from the API, then fetch only histories that
+      // are missing locally or whose updated_at has changed since the last sync.
+      try {
+        const result = await apiRequest('/api/v1/chat/sessions', { token });
+        const sessions = result.sessions || [];
+        setConversations(sessions);
+        const cachedById = new Map(cachedRecords.map((record) => [record.id, record]));
+        try {
+          await deleteCachedConversationsNotIn(accountKey, sessions.map((session) => session.id));
+        } catch (error) {
+          console.warn('Could not prune deleted conversations from browser cache:', error);
+        }
+
+        const staleSessions = sessions.filter((session) => {
+          const cached = cachedById.get(session.id);
+          return !cached || String(cached.session?.updated_at || '') !== String(session.updated_at || '');
+        });
+
+        // Limit concurrency so a user with a long history does not burst the API.
+        let nextIndex = 0;
+        const worker = async () => {
+          while (nextIndex < staleSessions.length) {
+            const session = staleSessions[nextIndex++];
+            try {
+              await ensureConversationLoaded(session.id, session, true);
+            } catch (error) {
+              // Do not discard an older cached copy when an individual refresh fails.
+              console.warn(`Could not refresh conversation ${session.id}:`, error);
+            }
+          }
+        };
+        await Promise.all(Array.from(
+          { length: Math.min(4, staleSessions.length) },
+          () => worker(),
+        ));
+        return sessions;
+      } catch (error) {
+        // Cached history is still available if the backend is offline.
+        console.warn('Could not synchronize conversation history:', error);
+        return cachedRecords.map((record) => record.session).filter(Boolean);
+      }
+    })();
+
+    historySyncPromises.current.set(accountKey, syncPromise);
+    try {
+      return await syncPromise;
+    } finally {
+      historySyncPromises.current.delete(accountKey);
+    }
+  }, [token, ensureConversationLoaded]);
 
   useEffect(() => {
     if (!token || !user) return;
     let alive = true;
-    apiRequest('/health').then((result) => { if (alive) setApiHealthy(result.status === 'ok'); }).catch(() => { if (alive) setApiHealthy(false); });
+    apiRequest('/health')
+      .then((result) => { if (alive) setApiHealthy(result.status === 'ok'); })
+      .catch(() => { if (alive) setApiHealthy(false); });
     refreshDocuments();
-    refreshConversations();
+    loadConversationHistory();
     return () => { alive = false; };
-  }, [token, user, refreshDocuments, refreshConversations]);
+  }, [token, user, refreshDocuments, loadConversationHistory]);
 
   const handleAuthenticated = (newToken, profile) => {
-    setToken(newToken); setUser(profile); setPage('overview'); setApiHealthy(true);
+    setToken(newToken);
+    setUser(profile);
+    setPage('overview');
+    setApiHealthy(true);
   };
 
   const newChat = () => { setActiveId(null); setPage('chat'); };
@@ -539,7 +735,17 @@ export default function App() {
         <div className="connection-pill"><span className={apiHealthy === false ? 'status-dot status-red' : 'status-dot'} />{apiHealthy === false ? 'API unavailable' : 'Connected'}</div>
         {page === 'overview' && <OverviewPage user={user} documents={documents} onNavigate={setPage} refreshDocuments={refreshDocuments} />}
         {page === 'documents' && <DocumentsPage token={token} user={user} documents={documents} setDocuments={setDocuments} refreshDocuments={refreshDocuments} />}
-        {page === 'chat' && <ChatPage token={token} conversations={conversations} activeId={activeId} setActiveId={setActiveId} onNewChat={newChat} refreshConversations={refreshConversations} />}
+        {page === 'chat' && <ChatPage
+          token={token}
+          conversations={conversations}
+          activeId={activeId}
+          setActiveId={setActiveId}
+          onNewChat={newChat}
+          refreshConversations={refreshConversations}
+          conversationMessages={conversationMessages}
+          ensureConversationLoaded={ensureConversationLoaded}
+          cacheConversationMessages={cacheConversationMessages}
+        />}
         {page === 'retrieval' && <RetrievalPage token={token} />}
       </main>
     </div>

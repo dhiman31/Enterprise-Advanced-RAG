@@ -125,17 +125,20 @@ def save_chat_turn(
         )
 
 
-def list_chat_sessions(user_id: str, tenant_id: str, limit: int = 50) -> list[dict]:
-    if limit < 1:
-        raise ValueError("limit must be positive")
+def list_chat_sessions(user_id: str, tenant_id: str) -> list[dict]:
+    """Return every session belonging to this user in this tenant.
+
+    The previous 50-session cap meant older conversations silently disappeared
+    from the client's history. Keep ownership filtering in SQL and return all
+    session summaries; the client caches message bodies separately in IndexedDB.
+    """
     with get_connection() as connection:
         return connection.execute(
             """SELECT id, title, created_at, updated_at
                FROM chat_sessions
                WHERE user_id = %s AND tenant_id = %s
-               ORDER BY updated_at DESC, id DESC
-               LIMIT %s""",
-            (user_id, tenant_id, limit),
+               ORDER BY updated_at DESC, id DESC""",
+            (user_id, tenant_id),
         ).fetchall()
 
 
@@ -150,7 +153,7 @@ def get_chat_session_messages(session_id: str, user_id: str, tenant_id: str) -> 
             raise ValueError("Chat session not found.")
 
         return connection.execute(
-            """SELECT role, content, created_at
+            """SELECT id, role, content, created_at
                FROM chat_messages
                WHERE session_id = %s AND user_id = %s AND tenant_id = %s
                ORDER BY sequence_id ASC""",

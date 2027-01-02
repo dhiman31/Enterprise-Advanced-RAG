@@ -5,13 +5,11 @@ import logging
 from hashlib import sha256
 from pathlib import Path
 import mimetypes
-import os
 from urllib.parse import quote
 from uuid import uuid4
 import psycopg
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -121,25 +119,6 @@ app = FastAPI(
     description="A cloud-first, multi-tenant enterprise knowledge assistant backend.",
     version="0.7.0",
     lifespan=lifespan,
-)
-
-# Allow only explicitly configured browser origins. Bearer-token authentication
-# does not require credentialed cross-site cookies.
-CORS_ORIGINS = [
-    origin.strip().rstrip("/")
-    for origin in os.getenv(
-        "CORS_ORIGINS",
-        "http://127.0.0.1:5173,http://localhost:5173",
-    ).split(",")
-    if origin.strip()
-]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Accept", "Authorization", "Content-Type"],
-    max_age=600,
 )
 
 

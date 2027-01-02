@@ -96,6 +96,14 @@ The UI calls these existing backend routes:
 
 No WebSocket connection is currently used by this frontend; chat requests are regular HTTPS requests.
 
+## Conversation history and browser cache
+
+After authentication, the frontend loads the complete conversation index for the signed-in user and preloads every conversation's messages. It writes each conversation to **IndexedDB** (not `localStorage`, which has a small quota). The cache is partitioned by both `tenant_id` and `user_id`.
+
+When the app is opened again, cached conversations are rendered immediately. The frontend then requests the user's session index and fetches message history only for conversations that are new or whose server `updated_at` value changed. Switching between conversations already in the cache is local and does not issue another history request.
+
+The backend's session-list query returns all of the current user's conversations; it is no longer limited to the latest 50. The API still enforces both user and tenant ownership. On sign-out, the current account's browser cache is deleted to avoid leaving private conversation content on a shared device. If IndexedDB is unavailable or blocked, the app continues with in-memory state and can still fetch history from the API, but the cache will not persist across reloads.
+
 ## Security and production notes
 
 - The frontend stores the bearer access token in browser `localStorage`. This is convenient for the current app, but JavaScript-accessible tokens are exposed if the page ever suffers an XSS vulnerability. Before a security-sensitive public launch, consider migrating authentication to Secure, HttpOnly, SameSite cookies with corresponding backend CSRF protection. Do not claim `localStorage` is equivalent to HttpOnly cookie storage.
