@@ -55,3 +55,11 @@ def test_reject_empty_text_file(tmp_path: Path) -> None:
 
     with pytest.raises(DocumentParseError, match="empty"):
         parse_document(file_path)
+
+
+def test_parse_text_from_bytes_without_disk(tmp_path: Path) -> None:
+    from app.document_parser import parse_document_bytes
+
+    result = parse_document_bytes(b"Cloud stored source code", ".txt")
+    assert result.text == "Cloud stored source code"
+    assert not list(tmp_path.iterdir())

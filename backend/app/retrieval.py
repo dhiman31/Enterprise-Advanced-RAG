@@ -1,4 +1,4 @@
-"""Tenant-aware hybrid retrieval: Qdrant + FTS5/BM25 + RRF + Voyage reranking."""
+"""Tenant-aware hybrid retrieval: Qdrant + PostgreSQL full-text + RRF + Voyage reranking."""
 from __future__ import annotations
 from collections import defaultdict
 import os
@@ -15,7 +15,7 @@ SPARSE_CANDIDATES = 30
 DEFAULT_RERANK_CANDIDATES = 20
 
 def _rrf_fuse(dense_hits: list[dict], sparse_hits: list[dict]) -> list[dict]:
-    """Fuse rankings without comparing dense and BM25 raw scores."""
+    """Fuse rankings without comparing dense and sparse raw scores."""
     fused = {}
     for source, hits in (("dense", dense_hits), ("sparse", sparse_hits)):
         for rank, hit in enumerate(hits, start=1):
@@ -38,7 +38,7 @@ def _rrf_fuse(dense_hits: list[dict], sparse_hits: list[dict]) -> list[dict]:
     return sorted(fused.values(), key=lambda x: (-x["rrf_score"], x["chunk_id"]))
 
 def _resolve_authorized_contexts(fused_hits: list[dict], tenant_id: str, role: str) -> list[dict]:
-    """Read candidate text from canonical SQLite and recheck access before external reranking."""
+    """Read candidate text from canonical PostgreSQL and recheck access before external reranking."""
     rrf_scores = {x["chunk_id"]: x["rrf_score"] for x in fused_hits}
     pdf_children = defaultdict(list)
     parent_by_child = {}
@@ -103,7 +103,7 @@ def _resolve_authorized_contexts(fused_hits: list[dict], tenant_id: str, role: s
     return sorted(contexts.values(), key=lambda x: (-x["rrf_score"], x["context_id"]))
 
 def retrieve_context(query: str, tenant_id: str, role: str, top_k: int = 5) -> dict:
-    """Dense + BM25 -> RRF -> authorized top-N shortlist -> Voyage -> final top-K."""
+    """Dense + PostgreSQL full-text -> RRF -> authorized shortlist -> Voyage -> final top-K."""
     query = query.strip()
     if not query:
         raise ValueError("Query cannot be empty.")

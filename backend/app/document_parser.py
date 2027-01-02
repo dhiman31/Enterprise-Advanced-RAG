@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
+from io import BytesIO
 from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
@@ -18,8 +19,15 @@ class ParsedDocument:
     page_texts: list[str] | None = None
 
 def parse_document(file_path: Path) -> ParsedDocument:
-    """Extract text from a supported document on disk."""
-    extension = file_path.suffix.lower()
+    """Extract text from a supported document on disk (legacy/test helper)."""
+    return parse_document_bytes(file_path.read_bytes(), file_path.suffix)
+
+
+def parse_document_bytes(contents: bytes, filename_or_extension: str) -> ParsedDocument:
+    """Extract text directly from uploaded bytes without writing to local disk."""
+    extension = Path(filename_or_extension).suffix.lower()
+    if not extension and filename_or_extension.startswith("."):
+        extension = filename_or_extension.lower()
 
     if extension not in SUPPORTED_EXTENSIONS:
         raise DocumentParseError(
@@ -28,10 +36,10 @@ def parse_document(file_path: Path) -> ParsedDocument:
 
     try:
         if extension == ".pdf":
-            return _parse_pdf(file_path)
+            return _parse_pdf_stream(BytesIO(contents))
         if extension == ".docx":
-            return _parse_docx(file_path)
-        return _parse_text_file(file_path)
+            return _parse_docx_stream(BytesIO(contents))
+        return _parse_text_bytes(contents)
     except DocumentParseError:
         raise
     except Exception as exc:
@@ -39,7 +47,11 @@ def parse_document(file_path: Path) -> ParsedDocument:
 
 
 def _parse_pdf(file_path: Path) -> ParsedDocument:
-    reader = PdfReader(str(file_path))
+    return _parse_pdf_stream(str(file_path))
+
+
+def _parse_pdf_stream(source) -> ParsedDocument:
+    reader = PdfReader(source)
 
     if reader.is_encrypted:
         raise DocumentParseError("Password-protected PDF files are not supported.")
@@ -56,7 +68,11 @@ def _parse_pdf(file_path: Path) -> ParsedDocument:
 
 
 def _parse_docx(file_path: Path) -> ParsedDocument:
-    document = Document(str(file_path))
+    return _parse_docx_stream(str(file_path))
+
+
+def _parse_docx_stream(source) -> ParsedDocument:
+    document = Document(source)
     parts: list[str] = []
 
     # Read paragraphs and tables in the same order they appear in the document.
@@ -80,8 +96,12 @@ def _parse_docx(file_path: Path) -> ParsedDocument:
 
 
 def _parse_text_file(file_path: Path) -> ParsedDocument:
+    return _parse_text_bytes(file_path.read_bytes())
+
+
+def _parse_text_bytes(contents: bytes) -> ParsedDocument:
     try:
-        text = file_path.read_text(encoding="utf-8-sig").strip()
+        text = contents.decode("utf-8-sig").strip()
     except UnicodeDecodeError as exc:
         raise DocumentParseError("Text files must use UTF-8 encoding.") from exc
 

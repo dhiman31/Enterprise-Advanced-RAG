@@ -1,16 +1,23 @@
-"""Local-first, multi-tenant Enterprise RAG API."""
+"""Cloud-first, multi-tenant Enterprise RAG API."""
 
 from contextlib import asynccontextmanager
 import logging
 from hashlib import sha256
 from pathlib import Path
+import mimetypes
+from urllib.parse import quote
 from uuid import uuid4
-import sqlite3
+import psycopg
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from app.sparse_store import delete_document_chunks, index_document_chunks
+from app.sparse_store import (
+    delete_document_chunks,
+    index_document_chunks,
+    initialize_sparse_store,
+)
 
 from app.auth import (
     ROLES,
@@ -40,7 +47,14 @@ from app.database import (
     list_documents,
     save_document_and_chunks,
 )
-from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document
+from app.document_parser import DocumentParseError, SUPPORTED_EXTENSIONS, parse_document_bytes
+from app.object_storage import (
+    ObjectStorageError,
+    check_r2_configuration,
+    delete_object,
+    download_object,
+    upload_object,
+)
 from app.embeddings import EMBEDDING_DIMENSION, MODEL_NAME, embed_texts
 from app.llm import LLMConfigurationError
 from app.retrieval import retrieve_context
@@ -53,8 +67,6 @@ from app.vector_store import (
     upsert_document_chunks,
 )
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-UPLOAD_DIR = BASE_DIR / "storage" / "uploads"
 MAX_FILE_SIZE = 10 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
@@ -92,15 +104,19 @@ class ChatRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Fail fast when deployed without R2 credentials instead of accepting uploads
+    # that can never be durably stored. This check does not make a network call.
+    check_r2_configuration()
     initialize_database()
     initialize_vector_store()
     initialize_chat_database()
+    initialize_sparse_store()
     yield
 
 
 app = FastAPI(
     title="Enterprise RAG API",
-    description="A local-first, multi-tenant enterprise knowledge assistant backend.",
+    description="A cloud-first, multi-tenant enterprise knowledge assistant backend.",
     version="0.7.0",
     lifespan=lifespan,
 )
@@ -127,7 +143,7 @@ def register_tenant(data: TenantRegistration) -> dict:
             full_name=data.admin_name.strip(),
             password_hash=hash_password(data.password),
         )
-    except sqlite3.IntegrityError as exc:
+    except psycopg.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="Tenant slug or email already exists.") from exc
     return {"tenant": tenant, "admin_user_id": user_id, "message": "Tenant created. Please log in."}
 
@@ -173,7 +189,7 @@ def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> d
             full_name=data.full_name.strip(), password_hash=hash_password(data.password),
             role=data.role,
         )
-    except sqlite3.IntegrityError as exc:
+    except psycopg.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="A user with this email already exists.") from exc
     return {"id": user["id"], "email": user["email"], "role": user["role"],
             "tenant_id": user["tenant_id"], "tenant_name": user["tenant_name"]}
@@ -181,7 +197,7 @@ def add_tenant_user(data: UserCreate, admin: dict = Depends(require_admin)) -> d
 
 @app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
 def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = Form(...), user: dict = Depends(get_current_user)) -> dict:
-    """Upload a document; tenant identity always comes from the access token."""
+    """Parse in memory and persist the original document privately in Cloudflare R2."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="A filename is required.")
     extension = Path(file.filename).suffix.lower()
@@ -197,40 +213,33 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
     if len(contents) > MAX_FILE_SIZE:
         raise HTTPException(status_code=413, detail="Maximum upload size is 10 MB.")
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     document_id = str(uuid4())
-    stored_path = UPLOAD_DIR / f"{document_id}{extension}"
-    stored_path.write_bytes(contents)
+    filename = Path(file.filename.replace("\\", "/")).name
+    file_type = extension[1:]
+    object_key = f"tenants/{user['tenant_id']}/documents/{document_id}/original{extension}"
+    checksum = sha256(contents).hexdigest()
+    object_uploaded = False
     vectors_may_exist = False
+    sparse_indexed = False
 
     try:
-        parsed = parse_document(stored_path)
-        chunks = chunk_document(parsed, extension[1:])
+        # Parsing and chunking use memory only; no ephemeral local upload directory.
+        parsed = parse_document_bytes(contents, extension)
+        chunks = chunk_document(parsed, file_type)
         searchable_chunks = get_searchable_chunks(chunks)
         vectors = embed_texts([chunk.text for chunk in searchable_chunks])
         if len(vectors) != len(searchable_chunks):
             raise RuntimeError("Embedding count does not match searchable chunk count.")
 
-        filename = Path(file.filename.replace("\\", "/")).name
-        file_type = extension[1:]
         strategies = {
             "pdf": "recursive_parent_child", "md": "structural_heading",
             "txt": "recursive_text", "docx": "recursive_text",
         }
-        try:
-            storage_path = stored_path.relative_to(BASE_DIR).as_posix()
-        except ValueError:
-            storage_path = stored_path.as_posix()
-        document = {
-            "id": document_id, "tenant_id": user["tenant_id"],
-            "tenant_name": user["tenant_name"], "uploaded_by": user["id"],
-            "allowed_roles": allowed_roles, "filename": filename, "file_type": file_type,
-            "storage_path": storage_path, "size_bytes": len(contents),
-            "character_count": len(parsed.text),
-            "page_count": len(parsed.page_texts) if parsed.page_texts is not None else None,
-            "chunking_strategy": strategies[file_type],
-            "checksum_sha256": sha256(contents).hexdigest(), "status": "processed",
-        }
+        content_type = file.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+        # Upload original first. Every later failure attempts compensating cleanup.
+        object_uploaded = True  # A failed response can still mean the remote write succeeded.
+        upload_object(object_key, contents, content_type, checksum)
 
         vectors_may_exist = bool(searchable_chunks)
         vector_count = upsert_document_chunks(
@@ -238,6 +247,7 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
             tenant_id=user["tenant_id"], tenant_name=user["tenant_name"],
             allowed_roles=allowed_roles, chunks=searchable_chunks, vectors=vectors,
         )
+        sparse_indexed = True  # Also clean up if the index write partially succeeds then raises.
         index_document_chunks(
             document_id=document_id,
             tenant_id=user["tenant_id"],
@@ -246,23 +256,37 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
             file_type=file_type,
             chunks=searchable_chunks,
         )
+
+        document = {
+            "id": document_id, "tenant_id": user["tenant_id"],
+            "tenant_name": user["tenant_name"], "uploaded_by": user["id"],
+            "allowed_roles": allowed_roles, "filename": filename, "file_type": file_type,
+            "storage_path": object_key, "storage_provider": "r2", "size_bytes": len(contents),
+            "character_count": len(parsed.text),
+            "page_count": len(parsed.page_texts) if parsed.page_texts is not None else None,
+            "chunking_strategy": strategies[file_type],
+            "checksum_sha256": checksum, "status": "processed",
+        }
         save_document_and_chunks(document, chunks)
     except DocumentParseError as exc:
-        stored_path.unlink(missing_ok=True)
+        _rollback_document_upload(
+            document_id, user["tenant_id"], object_key, object_uploaded,
+            vectors_may_exist, sparse_indexed,
+        )
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
-        if vectors_may_exist:
-            delete_document_vectors(document_id, user["tenant_id"])
-        stored_path.unlink(missing_ok=True)
+        _rollback_document_upload(
+            document_id, user["tenant_id"], object_key, object_uploaded,
+            vectors_may_exist, sparse_indexed,
+        )
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        if vectors_may_exist:
-            try:
-                delete_document_vectors(document_id, user["tenant_id"])
-            except Exception:
-                pass
-        stored_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=503, detail="Document processing or storage failed.") from exc
+        _rollback_document_upload(
+            document_id, user["tenant_id"], object_key, object_uploaded,
+            vectors_may_exist, sparse_indexed,
+        )
+        logger.exception("Document upload failed for tenant %s", user["tenant_id"])
+        raise HTTPException(status_code=503, detail="Document processing or cloud storage failed.") from exc
 
     return {
         "document_id": document_id, "filename": filename, "file_type": file_type,
@@ -270,8 +294,30 @@ def upload_document(file: UploadFile = File(...), allowed_roles: list[str] = For
         "allowed_roles": allowed_roles, "chunk_count": len(chunks),
         "embedded_chunk_count": vector_count, "embedding_model": MODEL_NAME,
         "embedding_dimension": EMBEDDING_DIMENSION, "vector_collection": COLLECTION_NAME,
-        "stored_in_sqlite": True, "stored_in_qdrant": True,
+        "stored_in_postgresql": True, "stored_in_qdrant": True, "stored_in_r2": True,
     }
+
+
+def _rollback_document_upload(
+    document_id: str, tenant_id: str, object_key: str, object_uploaded: bool,
+    vectors_may_exist: bool, sparse_indexed: bool,
+) -> None:
+    """Best-effort compensating cleanup across independent storage services."""
+    if sparse_indexed:
+        try:
+            delete_document_chunks(document_id, tenant_id)
+        except Exception:
+            logger.exception("Could not roll back sparse index for document %s", document_id)
+    if vectors_may_exist:
+        try:
+            delete_document_vectors(document_id, tenant_id)
+        except Exception:
+            logger.exception("Could not roll back vector index for document %s", document_id)
+    if object_uploaded:
+        try:
+            delete_object(object_key)
+        except Exception:
+            logger.exception("Could not roll back R2 object %s", object_key)
 
 
 @app.post("/api/v1/retrieval/search")
@@ -341,6 +387,27 @@ def get_document_by_id(document_id: str, user: dict = Depends(get_current_user))
     return document
 
 
+@app.get("/api/v1/documents/{document_id}/file")
+def download_document_file(document_id: str, user: dict = Depends(get_current_user)) -> Response:
+    """Download the original file only after tenant and role authorization."""
+    document = get_document(document_id, user["tenant_id"], user["role"])
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    try:
+        contents, content_type = download_object(document["storage_path"])
+    except ObjectStorageError as exc:
+        logger.exception("R2 download failed for document %s", document_id)
+        raise HTTPException(status_code=503, detail="Original document is temporarily unavailable.") from exc
+    safe_filename = "".join(ch for ch in document["filename"] if ch.isprintable()).replace('"', "")
+    encoded_filename = quote(safe_filename, safe="")
+    return Response(
+        content=contents,
+        media_type=content_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
+                 "X-Content-Type-Options": "nosniff"},
+    )
+
+
 @app.get("/api/v1/documents/{document_id}/chunks")
 def get_chunks_by_document_id(document_id: str, user: dict = Depends(get_current_user)) -> dict:
     document = get_document(document_id, user["tenant_id"], user["role"])
@@ -375,9 +442,15 @@ def remove_document(document_id: str, admin: dict = Depends(require_admin)) -> d
     document = get_document(document_id, admin["tenant_id"], "admin")
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
-    delete_document_vectors(document_id, admin["tenant_id"])
-    delete_document_chunks(document_id, admin["tenant_id"])
-    deleted = delete_document(document_id, admin["tenant_id"])
-    path = BASE_DIR / deleted["storage_path"]
-    path.unlink(missing_ok=True)
-    return {"deleted": True, "document_id": document_id}
+    try:
+        # Delete retrieval entries before the original object and metadata. The
+        # document row remains available if a later provider operation fails,
+        # allowing an operator to retry cleanup rather than losing its object key.
+        delete_document_vectors(document_id, admin["tenant_id"])
+        delete_document_chunks(document_id, admin["tenant_id"])
+        delete_object(document["storage_path"])
+        delete_document(document_id, admin["tenant_id"])
+    except Exception as exc:
+        logger.exception("Document deletion was incomplete for %s", document_id)
+        raise HTTPException(status_code=503, detail="Document deletion could not be completed.") from exc
+    return {"deleted": True, "document_id": document_id, "deleted_from_r2": True}

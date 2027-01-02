@@ -6,8 +6,7 @@ from app import database, main
 
 @pytest.fixture
 
-def client_with_tenant(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DATABASE_PATH", tmp_path / "test.db")
+def client_with_tenant(monkeypatch, postgres_schema):
     monkeypatch.setattr(main, "initialize_vector_store", lambda: None)
     database.initialize_database()
 

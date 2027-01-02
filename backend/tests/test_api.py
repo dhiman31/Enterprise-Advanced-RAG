@@ -21,10 +21,12 @@ def register_and_login(tenant_name, slug, email):
 
 
 @pytest.fixture(autouse=True)
-def isolated_storage(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DATABASE_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(main, "UPLOAD_DIR", tmp_path / "uploads")
+def isolated_storage(tmp_path, monkeypatch, postgres_schema):
     database.initialize_database()
+    objects = {}
+    monkeypatch.setattr(main, "upload_object", lambda key, contents, content_type, checksum: objects.__setitem__(key, (contents, content_type)))
+    monkeypatch.setattr(main, "download_object", lambda key: objects[key])
+    monkeypatch.setattr(main, "delete_object", lambda key: objects.pop(key, None))
     monkeypatch.setattr(main, "embed_texts", lambda texts: [[0.0] * 384 for _ in texts])
     stored = {}
 
@@ -35,6 +37,7 @@ def isolated_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "upsert_document_chunks", fake_upsert_document_chunks)
     monkeypatch.setattr(main, "delete_document_vectors", lambda document_id, tenant_id: stored.pop((tenant_id, document_id), None))
     monkeypatch.setattr(main, "get_document_vector_count", lambda document_id, tenant_id: stored.get((tenant_id, document_id), 0))
+    monkeypatch.setattr(main, "_test_r2_objects", objects, raising=False)
 
 
 def auth(token):
@@ -79,6 +82,11 @@ def test_upload_persists_tenant_and_allowed_roles():
     saved = database.get_document(body["document_id"], user["tenant_id"], "employee")
     assert saved["tenant_id"] == user["tenant_id"]
     assert saved["allowed_roles"] == ["employee", "hr"]
+    assert saved["storage_provider"] == "r2"
+    assert saved["storage_path"].startswith(f"tenants/{user['tenant_id']}/documents/{body['document_id']}/")
+    downloaded = client.get(f"/api/v1/documents/{body['document_id']}/file", headers=auth(token))
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"Employees can work remotely."
 
 
 def test_document_is_hidden_from_other_tenant():
@@ -140,3 +148,58 @@ def test_unsupported_file_rejected():
     response = client.post("/api/v1/documents/upload", headers=auth(token),
         files={"file": ("data.xlsx", b"data")}, data={"allowed_roles": ["employee"]})
     assert response.status_code == 415
+
+
+def test_original_file_download_is_tenant_and_role_scoped():
+    admin_token, admin = register_and_login("Acme", "acme", "admin@acme.test")
+    uploaded = upload(admin_token, roles=["hr"])
+    document_id = uploaded.json()["document_id"]
+
+    employee = client.post("/api/v1/admin/users", headers=auth(admin_token), json={
+        "full_name": "Engineer", "email": "engineer@acme.test",
+        "password": "secure-password-456", "role": "engineering",
+    })
+    assert employee.status_code == 201
+    employee_login = client.post("/api/v1/auth/login", json={
+        "email": "engineer@acme.test", "password": "secure-password-456",
+    })
+    employee_token = employee_login.json()["access_token"]
+    assert client.get(
+        f"/api/v1/documents/{document_id}/file", headers=auth(employee_token)
+    ).status_code == 404
+
+    other_token, _ = register_and_login("Beta", "beta", "admin@beta.test")
+    assert client.get(
+        f"/api/v1/documents/{document_id}/file", headers=auth(other_token)
+    ).status_code == 404
+
+
+def test_admin_delete_removes_r2_object_and_document_metadata():
+    token, user = register_and_login("Acme", "acme", "admin@acme.test")
+    uploaded = upload(token)
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()["document_id"]
+    object_store = main._test_r2_objects
+    saved = database.get_document(document_id, user["tenant_id"], "admin")
+    object_key = saved["storage_path"]
+    assert object_key in object_store
+
+    response = client.delete(f"/api/v1/documents/{document_id}", headers=auth(token))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted_from_r2"] is True
+    assert object_key not in object_store
+    assert database.get_document(document_id, user["tenant_id"], "admin") is None
+
+
+def test_upload_failure_rolls_back_r2_object(monkeypatch):
+    token, _ = register_and_login("Acme", "acme", "admin@acme.test")
+
+    def fail_sparse_index(**kwargs):
+        raise RuntimeError("simulated sparse-index failure")
+
+    monkeypatch.setattr(main, "index_document_chunks", fail_sparse_index)
+    response = upload(token)
+
+    assert response.status_code == 503
+    assert main._test_r2_objects == {}

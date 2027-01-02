@@ -92,8 +92,7 @@ def test_retrieval_rejects_invalid_top_k():
         raise AssertionError("Expected ValueError for invalid top_k")
 
 
-def test_get_parent_chunks_and_chunk_lookup_are_tenant_and_role_scoped(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DATABASE_PATH", tmp_path / "test.db")
+def test_get_parent_chunks_and_chunk_lookup_are_tenant_and_role_scoped(postgres_schema):
     database.initialize_database()
 
     tenant_id = "tenant-a"
